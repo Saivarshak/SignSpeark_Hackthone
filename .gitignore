@@ -16,10 +16,17 @@ env/
 .env
 
 # Generated local datasets, trained models, and evaluation reports
+# Keep only the compact runtime seed DB, MediaPipe task asset, and active 24-class model for deployment
 data/*
 !data/.gitkeep
+!data/signspeak.db
 models/*
 !models/.gitkeep
+!models/hand_landmarker.task
+!models/versions/
+models/versions/*
+!models/versions/asl_knn_20261222_204530_c28a/
+!models/versions/asl_knn_20261222_204530_c28a/**
 reports/*
 !reports/.gitkeep
 !reports/SAMPLE_REPORT_FORMAT.md

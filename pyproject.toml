@@ -1,0 +1,23 @@
+[project]
+name = "signspeak-asl"
+version = "2.0.0"
+description = "SignSpeak — Real-time ASL Hand-Sign to Text Translator (FastAPI + MediaPipe + scikit-learn)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.168.4",
+    "uvicorn[standard]==0.58.0",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+    "numpy==2.5.5",
+    "scikit-learn==1.10.0",
+    "joblib==1.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.29.0",
+    "pytest==9.2.0",
+]
+
+[tool.vercel]
+entrypoint = "backend.main:app"

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "backend/main.py": {
+      "maxDuration": 30,
+      "includeFiles": "{data/signspeak.db,models/hand_landmarker.task,models/versions/**,frontend/**}"
+    }
+  }
+}

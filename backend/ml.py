@@ -192,6 +192,18 @@ class ModelManager:
         self._last_train_error: str | None = None
         self.reload()
 
+    def _resolve_version_dir(self, storage_path: str, version_tag: str) -> Path:
+        """Resolve model artifact directory cross-platform (Windows DB path -> Linux/Vercel bundle)."""
+        candidates = [
+            Path(storage_path),
+            self.settings.model_versions_dir / version_tag,
+            self.settings.bundled_model_versions_dir / version_tag,
+        ]
+        for cand in candidates:
+            if (cand / "model.joblib").exists():
+                return cand
+        return candidates[0]
+
     def reload(self) -> None:
         """Load the active version recorded in SQLite model_versions."""
         with self._lock:
@@ -203,7 +215,8 @@ class ModelManager:
             if active_rec is None:
                 return
 
-            artifact_path = Path(active_rec["storage_path"]) / "model.joblib"
+            resolved_dir = self._resolve_version_dir(active_rec["storage_path"], active_rec["version_tag"])
+            artifact_path = resolved_dir / "model.joblib"
             if not artifact_path.exists():
                 self._active_meta = active_rec
                 self._load_error = (
@@ -614,7 +627,7 @@ class ModelManager:
         rec = self.repo.get_model_version(version_tag)
         if rec is None:
             raise KeyError(f"Model version '{version_tag}' not found.")
-        artifact = Path(rec["storage_path"]) / "model.joblib"
+        artifact = self._resolve_version_dir(rec["storage_path"], rec["version_tag"]) / "model.joblib"
         if not artifact.exists():
             raise FileNotFoundError(f"Model artifact missing at {artifact}.")
         self.repo.activate_model_version(version_tag)
@@ -625,7 +638,7 @@ class ModelManager:
         rec = self.repo.get_model_version(version_tag) if version_tag else self.repo.get_active_model_version()
         if rec is None:
             raise FileNotFoundError("Requested model version not found.")
-        path = Path(rec["storage_path"]) / "model.joblib"
+        path = self._resolve_version_dir(rec["storage_path"], rec["version_tag"]) / "model.joblib"
         if not path.exists():
             raise FileNotFoundError(f"Artifact file missing at {path}.")
         return path

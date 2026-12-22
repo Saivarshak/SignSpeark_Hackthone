@@ -73,6 +73,28 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _is_vercel_runtime() -> bool:
+    return bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+
+
+def _default_data_dir() -> Path:
+    explicit = os.getenv("SIGNSPEAK_DATA_DIR")
+    if explicit:
+        return Path(explicit)
+    if _is_vercel_runtime():
+        return Path("/tmp/signspeak/data")
+    return PROJECT_ROOT / "data"
+
+
+def _default_models_dir() -> Path:
+    explicit = os.getenv("SIGNSPEAK_MODELS_DIR")
+    if explicit:
+        return Path(explicit)
+    if _is_vercel_runtime():
+        return Path("/tmp/signspeak/models")
+    return PROJECT_ROOT / "models"
+
+
 @dataclass
 class Settings:
     """Application settings loaded from environment or .env."""
@@ -81,9 +103,13 @@ class Settings:
     host: str = field(default_factory=lambda: os.getenv("SIGNSPEAK_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: _env_int("SIGNSPEAK_PORT", 8000))
 
-    data_dir: Path = field(default_factory=lambda: Path(os.getenv("SIGNSPEAK_DATA_DIR", str(PROJECT_ROOT / "data"))))
-    models_dir: Path = field(default_factory=lambda: Path(os.getenv("SIGNSPEAK_MODELS_DIR", str(PROJECT_ROOT / "models"))))
+    data_dir: Path = field(default_factory=_default_data_dir)
+    models_dir: Path = field(default_factory=_default_models_dir)
     frontend_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "frontend")
+
+    # Read-only bundled seed paths (used on serverless platforms like Vercel)
+    bundled_data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
+    bundled_models_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "models")
 
     # Recognition defaults
     default_confidence_threshold: float = field(default_factory=lambda: min(0.99, max(0.30, _env_float("DEFAULT_CONFIDENCE_THRESHOLD", 0.80))))
@@ -109,6 +135,8 @@ class Settings:
         self.data_dir = Path(self.data_dir).resolve()
         self.models_dir = Path(self.models_dir).resolve()
         self.frontend_dir = Path(self.frontend_dir).resolve()
+        self.bundled_data_dir = Path(self.bundled_data_dir).resolve()
+        self.bundled_models_dir = Path(self.bundled_models_dir).resolve()
 
     @property
     def db_path(self) -> Path:
@@ -119,10 +147,22 @@ class Settings:
         return self.models_dir / "versions"
 
     @property
+    def bundled_model_versions_dir(self) -> Path:
+        return self.bundled_models_dir / "versions"
+
+    @property
     def hand_landmarker_task_path(self) -> Path:
-        return self.models_dir / "hand_landmarker.task"
+        runtime_path = self.models_dir / "hand_landmarker.task"
+        if runtime_path.exists():
+            return runtime_path
+        return self.bundled_models_dir / "hand_landmarker.task"
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.model_versions_dir.mkdir(parents=True, exist_ok=True)
+        # On serverless runtimes (e.g. Vercel /tmp), seed writable SQLite DB from bundled repo copy
+        bundled_db = self.bundled_data_dir / "signspeak.db"
+        if _is_vercel_runtime() and not self.db_path.exists() and bundled_db.exists() and self.db_path != bundled_db:
+            import shutil
+            shutil.copy2(bundled_db, self.db_path)

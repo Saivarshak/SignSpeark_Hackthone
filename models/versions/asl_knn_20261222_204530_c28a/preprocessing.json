@@ -1,0 +1,8 @@
+{
+  "normalization_version": "wrist_rel_palm_scale_handedness_v1",
+  "feature_count": 64,
+  "min_hand_scale": 0.0001,
+  "preserves_orientation": true,
+  "preserves_depth_z": true,
+  "includes_handedness": true
+}

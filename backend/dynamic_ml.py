@@ -127,6 +127,17 @@ class DynamicModelManager:
         self.dynamic_versions_dir.mkdir(parents=True, exist_ok=True)
         self.reload()
 
+    def _resolve_dynamic_dir(self, storage_path: str, version_tag: str) -> Path:
+        candidates = [
+            Path(storage_path),
+            self.dynamic_versions_dir / version_tag,
+            self.settings.bundled_models_dir / "dynamic_versions" / version_tag,
+        ]
+        for cand in candidates:
+            if (cand / "model.joblib").exists():
+                return cand
+        return candidates[0]
+
     def reload(self) -> None:
         with self._lock:
             self._model = None
@@ -135,7 +146,7 @@ class DynamicModelManager:
             rec = self.repo.get_active_dynamic_model()
             if rec is None:
                 return
-            path = Path(rec["storage_path"]) / "model.joblib"
+            path = self._resolve_dynamic_dir(rec["storage_path"], rec["version_tag"]) / "model.joblib"
             if not path.exists():
                 self._meta = rec
                 self._load_error = f"Active dynamic model artifact missing at {path}."
