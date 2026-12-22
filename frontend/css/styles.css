@@ -771,8 +771,20 @@ textarea.editor-lg {
 }
 
 .pred-letter.uncertain {
-  font-size: 1.5rem;
+  font-size: 1.55rem;
   color: var(--warn);
+}
+
+.pred-letter.waiting {
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.pred-letter.detecting {
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--indigo);
 }
 
 .pred-msg {

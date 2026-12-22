@@ -1,14 +1,26 @@
 /**
- * Temporal stability filter, pose hold-latch (prevents repeated letters),
- * and simple fingerspelling word builder.
+ * Continuous real-time sign-change state machine, temporal stability filter,
+ * and hold-latch duplicate prevention for fingerspelling.
+ *
+ * Behavior:
+ *  - Holding a pose (even with a brief 1-frame flicker) does NOT emit duplicates.
+ *  - Switching to a different sign and holding it for `requiredFrames` replaces
+ *    the current recognized letter and emits the new letter once.
+ *  - Removing the hand (`hasHand: false`) clears the current display state to
+ *    "Waiting for hand" and re-arms the latch so the same letter can be entered again.
+ *  - Sustained low-confidence/ambiguous frames clear the display to "Uncertain sign"
+ *    without emitting forced predictions.
  */
 
 export class TemporalRecognizer {
-  constructor(requiredFrames = 7) {
-    this.requiredFrames = Math.max(1, Number(requiredFrames) || 7);
+  constructor(requiredFrames = 7, { uncertainClearFrames = 3 } = {}) {
+    this.requiredFrames = Math.max(1, Math.min(30, Number(requiredFrames) || 7));
+    this.uncertainClearFrames = Math.max(1, Number(uncertainClearFrames) || 3);
     this.candidateLabel = null;
     this.consecutiveCount = 0;
-    this.latchedLabel = null; // Prevents inserting same letter while pose is held
+    this.latchedLabel = null;
+    this.displayedLabel = null;
+    this.uncertainCount = 0;
   }
 
   setRequiredFrames(n) {
@@ -19,40 +31,78 @@ export class TemporalRecognizer {
     this.candidateLabel = null;
     this.consecutiveCount = 0;
     this.latchedLabel = null;
+    this.displayedLabel = null;
+    this.uncertainCount = 0;
   }
 
   /**
-   * Feed one frame outcome into the stability tracker.
-   * Returns { stableLabel, count, required, emitLetter, heldLocked }
+   * Feed one frame classification result into the state machine.
+   * Returns { status, displayedLabel, stableLabel, count, required, emitLetter, heldLocked }
    */
   update({ accepted, label, hasHand }) {
     if (!hasHand) {
-      // Hand left frame -> clear stability and re-arm latch so duplicate letters can be signed again
+      // Hand left frame -> clear current recognition and re-arm latch for repeated letters
       this.reset();
-      return { stableLabel: null, count: 0, required: this.requiredFrames, emitLetter: null, heldLocked: false };
+      return {
+        status: "no_hand",
+        displayedLabel: null,
+        stableLabel: null,
+        count: 0,
+        required: this.requiredFrames,
+        emitLetter: null,
+        heldLocked: false,
+      };
     }
 
     if (!accepted || !label) {
-      // Low confidence / low margin resets consecutive count without guessing
+      // Reject weak/ambiguous frame without guessing
       this.candidateLabel = null;
       this.consecutiveCount = 0;
-      return { stableLabel: null, count: 0, required: this.requiredFrames, emitLetter: null, heldLocked: false };
+      this.uncertainCount += 1;
+
+      if (this.displayedLabel && this.uncertainCount < this.uncertainClearFrames) {
+        // Brief 1–2 frame wobble keeps current stable letter from flickering
+        return {
+          status: "recognized",
+          displayedLabel: this.displayedLabel,
+          stableLabel: this.displayedLabel,
+          count: 0,
+          required: this.requiredFrames,
+          emitLetter: null,
+          heldLocked: this.latchedLabel === this.displayedLabel,
+        };
+      }
+
+      // Sustained uncertain/unsupported pose -> show Uncertain sign, keep latch armed
+      this.displayedLabel = null;
+      return {
+        status: "uncertain",
+        displayedLabel: null,
+        stableLabel: null,
+        count: 0,
+        required: this.requiredFrames,
+        emitLetter: null,
+        heldLocked: false,
+      };
     }
 
+    // Valid accepted prediction for this frame
+    this.uncertainCount = 0;
     if (label === this.candidateLabel) {
       this.consecutiveCount += 1;
     } else {
       this.candidateLabel = label;
       this.consecutiveCount = 1;
-      // Moving cleanly to a different sign disengages previous letter latch
-      if (this.latchedLabel && this.latchedLabel !== label) {
-        this.latchedLabel = null;
-      }
+      // Do NOT clear `latchedLabel` here — a single noisy frame during a hold
+      // must never cause the held letter to be emitted a second time.
     }
 
     if (this.consecutiveCount >= this.requiredFrames) {
+      this.displayedLabel = label;
       if (this.latchedLabel === label) {
         return {
+          status: "recognized",
+          displayedLabel: label,
           stableLabel: label,
           count: this.requiredFrames,
           required: this.requiredFrames,
@@ -62,6 +112,8 @@ export class TemporalRecognizer {
       }
       this.latchedLabel = label;
       return {
+        status: "recognized",
+        displayedLabel: label,
         stableLabel: label,
         count: this.requiredFrames,
         required: this.requiredFrames,
@@ -70,7 +122,22 @@ export class TemporalRecognizer {
       };
     }
 
+    // Still stabilizing the candidate label
+    if (this.displayedLabel) {
+      return {
+        status: "recognized",
+        displayedLabel: this.displayedLabel,
+        stableLabel: this.displayedLabel,
+        count: this.consecutiveCount,
+        required: this.requiredFrames,
+        emitLetter: null,
+        heldLocked: this.latchedLabel === this.displayedLabel && this.candidateLabel === this.displayedLabel,
+      };
+    }
+
     return {
+      status: "detecting",
+      displayedLabel: null,
       stableLabel: null,
       count: this.consecutiveCount,
       required: this.requiredFrames,

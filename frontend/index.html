@@ -98,7 +98,7 @@
 
         <div class="topbar-right">
           <span id="hdr-camera-badge" class="badge badge-neutral">Camera: off</span>
-          <span id="hdr-model-badge" class="badge badge-warn">Model: checking…</span>
+          <span id="hdr-model-badge" class="badge badge-neutral">Model: checking…</span>
           <span class="badge badge-indigo hide-mobile">Local Only</span>
         </div>
       </header>
@@ -205,153 +205,84 @@
 
         <!-- ==================== PAGE 1: LIVE TRANSLATOR (Main Dashboard) ==================== -->
         <section id="page-translator" class="page-view active" aria-label="Live Translator">
-          <!-- KPI Row -->
-          <div class="kpi-row">
-            <div class="kpi-card">
-              <div class="kpi-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>
-              </div>
-              <div class="kpi-value-row">
-                <span class="kpi-value" id="kpi-model-state">Untrained</span>
-                <span class="badge badge-warn" id="kpi-model-pill">Setup needed</span>
-              </div>
-              <div class="kpi-label">Active Classifier</div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-              </div>
-              <div class="kpi-value-row">
-                <span class="kpi-value" id="kpi-total-samples">0</span>
-                <span class="badge badge-neutral" id="kpi-participants-pill">0 participants</span>
-                <span class="badge badge-indigo" id="kpi-recordings-pill">0 seq</span>
-              </div>
-              <div class="kpi-label">Static Samples &amp; Sequences</div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-              </div>
-              <div class="kpi-value-row">
-                <span class="kpi-value" id="kpi-latency">—</span>
-                <span class="badge badge-info" id="kpi-letters-pill">0 letters</span>
-              </div>
-              <div class="kpi-label">Last Inference Latency</div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-              </div>
-              <div class="kpi-value-row">
-                <span class="kpi-value" id="kpi-eval-acc">N/A</span>
-                <span class="badge badge-neutral" id="kpi-split-pill">No eval</span>
-              </div>
-              <div class="kpi-label">Held-Out Test Accuracy</div>
-            </div>
-          </div>
-
           <div class="translator-grid">
             <div id="translator-camera-slot"></div>
 
             <div>
-              <!-- Prediction Card -->
+              <!-- Automatic Live Recognition Card -->
               <section class="card">
                 <div class="card-header">
                   <div>
-                    <h2 class="card-title">Prediction &amp; Confidence</h2>
-                    <div class="card-desc">Rejects weak or ambiguous signs below threshold.</div>
+                    <h2 class="card-title">Live Recognition</h2>
+                    <div class="card-desc">Automatic continuous ASL fingerspelling — starts with the camera.</div>
                   </div>
-                  <div class="btn-group">
-                    <span id="rec-state-badge" class="badge badge-warn">model_not_trained</span>
-                    <button type="button" id="btn-toggle-translate" class="btn btn-primary btn-sm">Start Translation</button>
-                  </div>
+                  <span id="rec-state-badge" class="badge badge-neutral">Waiting for camera</span>
                 </div>
                 <div class="card-body">
-                  <div id="translator-model-alert" class="alert alert-warn">
-                    No trained model loaded yet. Go to <strong>Dataset Collection</strong> and <strong>Model Training</strong> to train your own ISL model.
+                  <div id="translator-model-alert" class="alert alert-warn hidden" role="alert">
+                    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem;">
+                      <span id="translator-model-alert-text">No active ASL model is ready yet. Open Model Training to set one up.</span>
+                      <button type="button" class="btn btn-primary btn-sm" data-goto="training">Go to Model Training</button>
+                    </div>
                   </div>
 
                   <div class="prediction-hero">
-                    <div class="pred-kicker">Current Recognition</div>
-                    <div id="pred-display" class="pred-letter">—</div>
-                    <div id="pred-message" class="pred-msg">Waiting for camera and trained model.</div>
+                    <div class="pred-kicker">Current Recognized Letter</div>
+                    <div id="pred-display" class="pred-letter waiting">Waiting for hand</div>
+                    <div id="pred-message" class="pred-msg">Click Start Camera to begin automatic recognition.</div>
                   </div>
 
                   <div class="meter">
                     <div class="meter-head">
-                      <span>Confidence Score (estimate, not guaranteed accuracy)</span>
+                      <span>Recognition Confidence</span>
                       <strong id="pred-conf-val">—</strong>
                     </div>
                     <div class="progress"><div id="pred-conf-bar" class="progress-fill"></div></div>
                   </div>
 
-                  <div class="meter">
+                  <div class="meter" style="margin-bottom:0;">
                     <div class="meter-head">
-                      <span>Top-2 Margin (ambiguity guard)</span>
-                      <strong id="pred-margin-val">—</strong>
-                    </div>
-                    <div class="progress"><div id="pred-margin-bar" class="progress-fill warn"></div></div>
-                  </div>
-
-                  <div class="meter">
-                    <div class="meter-head">
-                      <span>Stability Window (consecutive frames)</span>
+                      <span>Sign Stability</span>
                       <strong id="pred-stable-val">0 / 7</strong>
                     </div>
                     <div class="progress"><div id="pred-stable-bar" class="progress-fill info"></div></div>
                   </div>
 
-                  <div id="top-two-box" class="btn-group hidden" style="margin-bottom:0.65rem;"></div>
-
-                  <div class="status-strip">
-                    <div class="field" style="min-width:160px;flex:1;">
-                      <label for="active-model-select" style="margin-bottom:0.2rem;">Active Model</label>
-                      <select id="active-model-select" disabled>
-                        <option value="random_forest">Random Forest</option>
-                      </select>
-                    </div>
-                    <span id="latch-status" class="badge badge-neutral">Hold latch: ready</span>
-                  </div>
+                  <div id="top-two-box" class="btn-group hidden" style="margin-top:0.65rem;"></div>
                 </div>
               </section>
 
-              <!-- Compact Word Builder Panel -->
+              <!-- Automatically Generated Text & Speech Card -->
               <section class="card">
                 <div class="card-header">
                   <div>
-                    <h2 class="card-title">Output &amp; Speech</h2>
-                    <div class="card-desc">Stable letters append automatically when enabled.</div>
+                    <h2 class="card-title">Translated Text</h2>
+                    <div class="card-desc">Auto-builds words from stable signs. Lower hand briefly to repeat a letter.</div>
                   </div>
-                  <button type="button" id="btn-add-current" class="btn btn-primary btn-sm" disabled>+ Add Letter</button>
+                  <span id="char-count" class="badge badge-neutral">0 characters</span>
                 </div>
                 <div class="card-body">
-                  <div class="field" style="margin-bottom:0.5rem;">
-                    <label for="output-text">Translated Text (editable)</label>
-                    <textarea id="output-text" placeholder="Recognized letters appear here. Type or edit anytime…"></textarea>
+                  <div class="field" style="margin-bottom:0.6rem;">
+                    <label for="output-text" class="hidden">Translated Text</label>
+                    <textarea id="output-text" placeholder="Recognized letters appear here automatically. You can also type or edit…"></textarea>
                   </div>
 
-                  <div class="status-strip" style="margin-top:0;margin-bottom:0.55rem;">
-                    <span id="char-count">0 characters</span>
-                    <div class="btn-group">
-                      <button type="button" id="btn-space" class="btn btn-sm">Space</button>
-                      <button type="button" id="btn-backspace" class="btn btn-sm">Backspace</button>
-                      <button type="button" id="btn-undo" class="btn btn-sm" disabled>Undo</button>
-                      <button type="button" id="btn-copy" class="btn btn-sm">Copy</button>
-                      <button type="button" id="btn-clear-text" class="btn btn-danger btn-sm">Clear</button>
-                    </div>
+                  <div class="btn-group" style="margin-bottom:0.65rem;">
+                    <button type="button" id="btn-space" class="btn btn-sm">Space</button>
+                    <button type="button" id="btn-backspace" class="btn btn-sm">Backspace</button>
+                    <button type="button" id="btn-undo" class="btn btn-sm" disabled>Undo</button>
+                    <button type="button" id="btn-copy" class="btn btn-sm">Copy Text</button>
+                    <button type="button" id="btn-clear-text" class="btn btn-danger btn-sm">Clear Text</button>
                   </div>
 
                   <div id="tts-status" class="alert alert-info hidden" role="status"></div>
                   <div class="btn-group">
-                    <button type="button" id="btn-speak" class="btn btn-primary">
+                    <button type="button" id="btn-speak" class="btn btn-primary btn-sm">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
                       Speak
                     </button>
-                    <button type="button" id="btn-stop-speak" class="btn">Stop</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-goto="builder">Open full Word Builder →</button>
+                    <button type="button" id="btn-stop-speak" class="btn btn-sm">Stop</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-goto="builder">Full Word Builder →</button>
                   </div>
                 </div>
               </section>
@@ -363,7 +294,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Practice Mode: <span id="practice-target-name">Letter L</span></h2>
-                <div class="card-desc">Hold the target ISL static hand pose steadily until recognized across consecutive frames.</div>
+                <div class="card-desc">Hold the target ASL static hand pose steadily until recognized across consecutive frames.</div>
               </div>
               <div class="btn-group">
                 <span id="practice-status-badge" class="badge badge-indigo">Practicing</span>
@@ -499,10 +430,11 @@
                   </div>
 
                   <div id="train-letter-note" class="alert alert-info" style="font-size:0.79rem;"></div>
+                  <div id="sample-save-feedback" class="alert alert-success hidden" role="status" style="font-size:0.8rem;"></div>
 
                   <div class="btn-group" style="margin-bottom:0.75rem;">
                     <button type="button" id="btn-capture-burst" class="btn btn-primary">Start Burst Capture</button>
-                    <button type="button" id="btn-capture-one" class="btn">Capture Sample</button>
+                    <button type="button" id="btn-capture-one" class="btn">Capture &amp; Save Sample</button>
                     <button type="button" id="btn-capture-stop" class="btn btn-danger" disabled>Stop Capture</button>
                   </div>
 
@@ -705,6 +637,7 @@
               <span id="train-model-state" class="badge badge-warn">model_not_trained</span>
             </div>
             <div class="card-body">
+              <div id="train-stale-banner" class="alert alert-warn hidden" role="status" style="margin-bottom:0.85rem;"></div>
               <div class="form-grid">
                 <div class="field">
                   <label for="train-model-choice">Classifier(s)</label>
@@ -730,10 +663,10 @@
 
               <label class="toggle-row" style="margin-bottom:0.45rem;">
                 <input type="checkbox" id="chk-activate-if-passed" checked>
-                Activate new version automatically <strong>only if</strong> held-out evaluation accuracy passes minimum gate (≥60%).
+                Activate new version automatically <strong>only if</strong> held-out evaluation accuracy passes minimum gate (≥50%).
               </label>
               <label class="toggle-row" style="margin-bottom:0.85rem;">
-                <input type="checkbox" id="chk-allow-sample-split">
+                <input type="checkbox" id="chk-allow-sample-split" checked>
                 Allow non-participant-independent sample split when fewer than 2 participants exist (explicitly flagged in results).
               </label>
 
@@ -846,8 +779,8 @@
                 <div id="manual-letter-keys" class="manual-keys" style="gap:0.45rem;"></div>
                 <hr class="divider">
                 <div style="font-size:0.8rem;color:var(--text-muted);">
-                  <strong>Tip for repeated letters:</strong> While holding a sign in Live Translator, the hold latch prevents accidental repeats (e.g., <code>AAAA</code>).
-                  To enter <code>AA</code>, lower your hand briefly to re-arm, or click the letter key / <strong>+ Add Letter</strong> button.
+                  <strong>Tip for repeated letters:</strong> While holding a sign in Live Translator, the system prevents accidental repeats (e.g., <code>AAAA</code>).
+                  To enter <code>AA</code>, lower your hand briefly to re-arm, or click the letter key above.
                 </div>
               </div>
             </section>
@@ -1018,7 +951,7 @@
       </main>
 
       <footer class="app-footer">
-        <div><strong>SignSpeak</strong> — Minimalist static ISL fingerspelling MVP. Not a substitute for a qualified interpreter.</div>
+        <div><strong>SignSpeak</strong> — Minimalist static ASL fingerspelling MVP. Not a substitute for a qualified interpreter.</div>
         <div>Local SQLite &amp; Joblib storage · No raw video uploaded</div>
       </footer>
     </div>

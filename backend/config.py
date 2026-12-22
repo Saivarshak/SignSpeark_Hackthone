@@ -91,7 +91,7 @@ class Settings:
     default_consecutive_frames: int = field(default_factory=lambda: max(3, min(30, _env_int("DEFAULT_CONSECUTIVE_FRAMES", 7))))
 
     # Dataset health targets
-    min_samples_per_class_gate: int = 10  # Software gate only; NOT enough for robust recognition
+    min_samples_per_class_gate: int = 3   # Technical prototype gate only; 40-60 from >=3 people recommended!
     recommended_samples_min: int = 40
     recommended_samples_max: int = 60
     recommended_participants_min: int = 3

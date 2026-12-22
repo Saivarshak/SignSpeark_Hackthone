@@ -387,14 +387,54 @@ async function startCamera(overrideDeviceId = null) {
   $("hdr-camera-badge").className = "badge badge-success";
 
   cameraRunning = true;
-  if (modelStatus && modelStatus.ready) setTranslating(true);
-
+  await loadModelStatus();
   await populateCameraDevices();
   await ensureDetectorReady();
+
+  if (modelStatus && modelStatus.ready) {
+    setTranslating(true);
+    setTranslatorIdleState("waiting_hand");
+  } else {
+    setTranslating(false);
+    setTranslatorIdleState("no_model");
+  }
 
   fpsFrames = 0;
   fpsStart = performance.now();
   rafId = requestAnimationFrame(frameLoop);
+}
+
+function setTranslatorIdleState(mode) {
+  const badge = $("rec-state-badge");
+  const display = $("pred-display");
+  const msg = $("pred-message");
+  if (!badge || !display || !msg) return;
+
+  $("pred-conf-val").textContent = "—";
+  $("pred-conf-bar").style.width = "0%";
+  $("pred-stable-val").textContent = `0 / ${recognizer.requiredFrames}`;
+  $("pred-stable-bar").style.width = "0%";
+  $("top-two-box").classList.add("hidden");
+
+  if (mode === "waiting_hand") {
+    badge.textContent = "Waiting for hand";
+    badge.className = "badge badge-info";
+    display.textContent = "Waiting for hand";
+    display.className = "pred-letter waiting";
+    msg.textContent = "Show one hand clearly inside the frame.";
+  } else if (mode === "no_model") {
+    badge.textContent = "Setup needed";
+    badge.className = "badge badge-warn";
+    display.textContent = "—";
+    display.className = "pred-letter waiting";
+    msg.textContent = "Train and activate a model in Model Training to enable live recognition.";
+  } else {
+    badge.textContent = "Waiting for camera";
+    badge.className = "badge badge-neutral";
+    display.textContent = "Waiting for hand";
+    display.className = "pred-letter waiting";
+    msg.textContent = "Click Start Camera to begin automatic recognition.";
+  }
 }
 
 function stopCamera() {
@@ -427,6 +467,7 @@ function stopCamera() {
   $("cam-hand-badge").textContent = "Hand: —";
   $("hdr-camera-badge").textContent = "Camera: off";
   $("hdr-camera-badge").className = "badge badge-neutral";
+  setTranslatorIdleState(modelStatus && modelStatus.ready ? "stopped" : "no_model");
 }
 
 function switchCamera() {
@@ -444,15 +485,7 @@ function switchCamera() {
 
 function setTranslating(on) {
   translating = Boolean(on);
-  const btn = $("btn-toggle-translate");
-  if (translating) {
-    btn.textContent = "Stop Translation";
-    btn.classList.remove("btn-primary");
-    btn.classList.add("btn-danger");
-  } else {
-    btn.textContent = "Start Translation";
-    btn.classList.add("btn-primary");
-    btn.classList.remove("btn-danger");
+  if (!translating) {
     recognizer.reset();
   }
 }
@@ -531,7 +564,7 @@ function frameLoop() {
     fpsStart = now;
   }
 
-  if (activePage === "translator" && (translating || practiceTargetLetter)) {
+  if (activePage === "translator" && (translating || practiceTargetLetter || (modelStatus && modelStatus.ready))) {
     if (now - lastBrightnessCheckAt >= 1200) {
       lastBrightnessValue = measureVideoBrightness(video);
       lastBrightnessCheckAt = now;
@@ -549,16 +582,18 @@ function frameLoop() {
         0
       );
     } else if (!lastDetection.detected) {
-      recognizer.update({ accepted: false, label: null, hasHand: false });
+      const stab = recognizer.update({ accepted: false, label: null, hasHand: false });
       updatePredictionUI(
         {
-          state: modelStatus && modelStatus.ready ? "no_hand" : (modelStatus ? modelStatus.status : "model_not_trained"),
-          message: modelStatus && modelStatus.ready ? "No hand detected. Show one hand clearly inside the frame." : (modelStatus ? modelStatus.message : "No trained model yet."),
+          state: modelStatus && modelStatus.ready ? "no_hand" : "setup_needed",
+          message: modelStatus && modelStatus.ready
+            ? "Show one hand clearly inside the frame."
+            : "Train and activate a model in Model Training to enable live recognition.",
           confidence: null,
           margin: null,
           top_two: [],
         },
-        { count: 0, required: recognizer.requiredFrames, heldLocked: false }
+        stab
       );
       if (practiceTargetLetter && !practiceCompleted) {
         practiceStableCount = 0;
@@ -569,7 +604,7 @@ function frameLoop() {
       sendPrediction(lastDetection);
     } else if (practiceTargetLetter && (!modelStatus || !modelStatus.ready)) {
       setPracticeFeedback(
-        "Active static ASL model is not trained/loaded yet — collect samples and train in Model Training.",
+        "No active ASL model is ready yet — open Model Training to train one.",
         "warn",
         null,
         0
@@ -624,50 +659,63 @@ async function sendPrediction(det) {
 function updatePredictionUI(p, stab) {
   const badge = $("rec-state-badge");
   const display = $("pred-display");
-  badge.textContent = p.state || "idle";
+  const status = stab && stab.status ? stab.status : (p.state === "no_hand" ? "no_hand" : "uncertain");
 
-  if (p.state === "accepted") {
+  if (p.state === "setup_needed" || p.state === "model_not_trained" || p.state === "model_load_failed") {
+    badge.textContent = "Setup needed";
+    badge.className = p.state === "model_load_failed" ? "badge badge-danger" : "badge badge-warn";
+    display.textContent = "—";
+    display.className = "pred-letter waiting";
+    lastAcceptedLabel = null;
+  } else if (status === "no_hand") {
+    badge.textContent = "Waiting for hand";
+    badge.className = "badge badge-info";
+    display.textContent = "Waiting for hand";
+    display.className = "pred-letter waiting";
+    lastAcceptedLabel = null;
+  } else if (status === "recognized" && stab.displayedLabel) {
+    badge.textContent = "Recognized";
     badge.className = "badge badge-success";
-    display.textContent = p.label || "—";
-    display.classList.remove("uncertain");
-    lastAcceptedLabel = p.label;
-    $("btn-add-current").disabled = false;
-  } else if (p.state === "uncertain_low_confidence" || p.state === "uncertain_low_margin") {
+    display.textContent = stab.displayedLabel;
+    display.className = "pred-letter";
+    lastAcceptedLabel = stab.displayedLabel;
+  } else if (status === "detecting") {
+    badge.textContent = "Detecting…";
+    badge.className = "badge badge-indigo";
+    display.textContent = "Hold steady…";
+    display.className = "pred-letter detecting";
+    lastAcceptedLabel = null;
+  } else {
+    badge.textContent = "Uncertain sign";
     badge.className = "badge badge-warn";
     display.textContent = "Uncertain sign";
-    display.classList.add("uncertain");
+    display.className = "pred-letter uncertain";
     lastAcceptedLabel = null;
-    $("btn-add-current").disabled = true;
-  } else {
-    badge.className = p.state === "no_hand" ? "badge badge-neutral" : (p.state === "model_load_failed" ? "badge badge-danger" : "badge badge-warn");
-    display.textContent = "—";
-    display.classList.remove("uncertain");
-    lastAcceptedLabel = null;
-    $("btn-add-current").disabled = true;
   }
 
-  $("pred-message").textContent = p.message || "";
-  if (p.inference_ms !== null && p.inference_ms !== undefined) {
-    $("kpi-latency").textContent = `${Number(p.inference_ms).toFixed(1)} ms`;
-  }
+  $("pred-message").textContent =
+    status === "no_hand"
+      ? "Show one hand clearly inside the frame."
+      : status === "recognized" && stab.displayedLabel
+      ? (stab.heldLocked
+          ? `Holding '${stab.displayedLabel}' — change sign or lower hand to add another.`
+          : `Recognized '${stab.displayedLabel}'.`)
+      : status === "detecting"
+      ? `Hold your sign steady (${stab.count}/${stab.required})…`
+      : (p.message || "Adjust hand pose or lighting for a clearer reading.");
 
   const conf = p.confidence !== null && p.confidence !== undefined ? Number(p.confidence) : null;
   $("pred-conf-val").textContent = conf !== null ? `${(conf * 100).toFixed(1)}%` : "—";
   $("pred-conf-bar").style.width = conf !== null ? `${Math.round(conf * 100)}%` : "0%";
 
-  const margin = p.margin !== null && p.margin !== undefined ? Number(p.margin) : null;
-  $("pred-margin-val").textContent = margin !== null ? `${(margin * 100).toFixed(1)}%` : "—";
-  $("pred-margin-bar").style.width = margin !== null ? `${Math.min(100, Math.round(margin * 100))}%` : "0%";
-
   const req = stab.required || recognizer.requiredFrames;
-  const cnt = stab.count || 0;
+  const cnt = status === "recognized" && stab.heldLocked ? req : (stab.count || 0);
   $("pred-stable-val").textContent = `${cnt} / ${req}`;
   $("pred-stable-bar").style.width = `${Math.min(100, Math.round((cnt / Math.max(1, req)) * 100))}%`;
-  $("latch-status").textContent = stab.heldLocked ? "Hold latch: locked" : "Hold latch: ready";
 
   const two = p.top_two || [];
   const box = $("top-two-box");
-  if (two.length > 0) {
+  if (two.length > 0 && status !== "no_hand") {
     box.classList.remove("hidden");
     box.innerHTML = two
       .map((item, idx) => `<span class="badge badge-neutral">#${idx + 1} ${esc(item.label)}: ${(item.probability * 100).toFixed(1)}%</span>`)
@@ -1046,11 +1094,17 @@ function updateSelectedLetterNote() {
   });
 }
 
-async function captureSample(det, fromBurst = false) {
-  const participant_id = $("train-participant-id").value.trim();
-  const label = $("train-letter-select").value;
-  if (!participant_id) {
-    toast("Enter an anonymous participant ID (e.g., person-01).");
+async function captureSample(det, fromBurst = false, labelOverride = null) {
+  const participant_id = $("train-participant-id").value.trim() || "person-01";
+  const label = (labelOverride || $("train-letter-select").value || "A").toUpperCase();
+  const fb = $("sample-save-feedback");
+  if (!det || !det.landmarksArray || det.landmarksArray.length !== 21) {
+    toast("No 21-point hand detected. Hold your hand clearly in front of the camera.");
+    if (fb) {
+      fb.className = "alert alert-danger";
+      fb.textContent = "Cannot save: no 21 hand landmarks detected in the current frame.";
+      fb.classList.remove("hidden");
+    }
     if (fromBurst) stopBurstCapture();
     return;
   }
@@ -1070,9 +1124,21 @@ async function captureSample(det, fromBurst = false) {
       }),
     });
     if (!res.ok) {
-      toast(res.data.detail || "Failed to save sample.");
+      const errMsg = res.data.detail || "Database save failed.";
+      toast(errMsg);
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = `Save failed: ${errMsg}`;
+        fb.classList.remove("hidden");
+      }
       if (fromBurst) stopBurstCapture();
       return;
+    }
+    const okMsg = `Saved Sample #${res.data.id} — ASL ${label} (${res.data.raw_coordinate_count} raw coords, ${res.data.feature_count} normalized) persisted to SQLite.`;
+    if (fb) {
+      fb.className = "alert alert-success";
+      fb.textContent = okMsg;
+      fb.classList.remove("hidden");
     }
     if (fromBurst) {
       captureDone += 1;
@@ -1085,12 +1151,12 @@ async function captureSample(det, fromBurst = false) {
         toast(`Saved ${captureDone} sample(s) for ASL Letter ${label}.`);
       }
     } else {
-      toast(`Saved 1 sample for ASL Letter ${label} (${participant_id}).`);
+      toast(okMsg);
     }
     if (!fromBurst || captureDone % 5 === 0 || captureDone >= captureTarget) {
-      loadDatasetSummary();
-      loadRecentSamples();
-      loadModelStatus();
+      await loadDatasetSummary();
+      await loadRecentSamples();
+      await loadModelStatus();
     }
   } finally {
     captureInFlight = false;
@@ -1268,8 +1334,7 @@ async function loadRecordings() {
   ]);
   if (sumRes.ok) {
     const total = sumRes.data.total_recordings || 0;
-    $("mov-saved-total").textContent = total;
-    $("kpi-recordings-pill").textContent = `${total} seq`;
+    if ($("mov-saved-total")) $("mov-saved-total").textContent = total;
   }
   if (!listRes.ok) return;
   const rows = listRes.data.recordings || [];
@@ -1429,10 +1494,6 @@ async function loadDatasetSummary() {
       valEl.style.color = "var(--success)";
     }
   }
-
-  $("kpi-total-samples").textContent = datasetSummary.total_samples;
-  $("kpi-participants-pill").textContent = `${datasetSummary.total_participants} participant${datasetSummary.total_participants === 1 ? "" : "s"}`;
-  $("kpi-letters-pill").textContent = `${datasetSummary.active_letter_count}/24 static`;
 
   $("ds-warnings").innerHTML = (datasetSummary.warnings || [])
     .map((w) => `<div class="alert alert-warn" style="margin-bottom:0.4rem;">${esc(w)}</div>`)
@@ -1703,42 +1764,50 @@ async function loadModelStatus() {
   const hBadge = $("hdr-model-badge");
   const tBadge = $("train-model-state");
   const trAlert = $("translator-model-alert");
+  const trAlertText = $("translator-model-alert-text");
+  const staleBanner = $("train-stale-banner");
   tBadge.textContent = modelStatus.status;
 
   if (modelStatus.ready && modelStatus.status === "model_trained") {
-    hBadge.textContent = modelStatus.stale ? `Model: trained (stale)` : `Model: model_trained`;
-    hBadge.className = `badge ${modelStatus.stale ? "badge-warn" : "badge-success"}`;
+    // Keep Live Translator clean — no stale/dataset-version warnings on the main page!
+    hBadge.textContent = "Model: ready";
+    hBadge.className = "badge badge-success";
+    trAlert.classList.add("hidden");
+
+    // Show retraining suggestion ONLY on the Model Training dashboard
     tBadge.className = `badge ${modelStatus.stale ? "badge-warn" : "badge-success"}`;
-    trAlert.className = `alert ${modelStatus.stale ? "alert-warn" : "alert-success"}`;
-    trAlert.textContent = modelStatus.message;
-    $("kpi-model-state").textContent = modelStatus.active_model_type === "knn" ? "KNN" : "RF";
-    $("kpi-model-pill").textContent = modelStatus.stale ? "Retrain suggested" : `${modelStatus.labels.length}/24 static`;
-    $("kpi-model-pill").className = `badge ${modelStatus.stale ? "badge-warn" : "badge-success"}`;
-    const activeM = (modelStatus.metrics || {})[modelStatus.active_model_type];
-    $("kpi-eval-acc").textContent = activeM ? `${(activeM.accuracy * 100).toFixed(1)}%` : "N/A";
-    $("kpi-split-pill").textContent = modelStatus.participant_independent ? "Unseen test" : "Sample split";
-    $("kpi-split-pill").className = `badge ${modelStatus.participant_independent ? "badge-success" : "badge-warn"}`;
-    $("active-model-select").innerHTML = `<option value="${esc(modelStatus.active_version)}">${esc(modelStatus.active_version)} (${esc(modelStatus.active_model_type)})</option>`;
+    if (staleBanner) {
+      if (modelStatus.stale) {
+        staleBanner.textContent =
+          `Dataset changed (v${modelStatus.current_dataset_version} vs model v${modelStatus.model_dataset_version}). ` +
+          `Retrain to include new samples in a fresh model version.`;
+        staleBanner.classList.remove("hidden");
+      } else {
+        staleBanner.classList.add("hidden");
+      }
+    }
+    if (cameraRunning && !translating) setTranslating(true);
+    if (!cameraRunning) setTranslatorIdleState("stopped");
   } else if (modelStatus.status === "model_load_failed") {
-    hBadge.textContent = "Model: model_load_failed";
+    hBadge.textContent = "Model: error";
     hBadge.className = "badge badge-danger";
     tBadge.className = "badge badge-danger";
     trAlert.className = "alert alert-danger";
-    trAlert.textContent = modelStatus.message;
-    $("kpi-model-state").textContent = "Load Error";
-    $("kpi-model-pill").textContent = "Check artifact";
-    $("kpi-model-pill").className = "badge badge-danger";
-    $("kpi-eval-acc").textContent = "N/A";
+    trAlertText.textContent = "The saved model could not be loaded. Open Model Training to retrain or activate another version.";
+    trAlert.classList.remove("hidden");
+    if (staleBanner) staleBanner.classList.add("hidden");
+    setTranslating(false);
+    if (!cameraRunning) setTranslatorIdleState("no_model");
   } else {
-    hBadge.textContent = `Model: ${modelStatus.status}`;
+    hBadge.textContent = "Model: setup needed";
     hBadge.className = "badge badge-warn";
     tBadge.className = "badge badge-warn";
     trAlert.className = "alert alert-warn";
-    trAlert.textContent = modelStatus.message;
-    $("kpi-model-state").textContent = "Untrained";
-    $("kpi-model-pill").textContent = "Setup needed";
-    $("kpi-model-pill").className = "badge badge-warn";
-    $("kpi-eval-acc").textContent = "N/A";
+    trAlertText.textContent = "No trained ASL model is active yet. Open Model Training to set one up before translating.";
+    trAlert.classList.remove("hidden");
+    if (staleBanner) staleBanner.classList.add("hidden");
+    setTranslating(false);
+    if (!cameraRunning) setTranslatorIdleState("no_model");
   }
 
   renderManualKeys(modelStatus.labels || []);
@@ -1764,6 +1833,7 @@ async function trainModels() {
     rf_n_estimators: Number($("train-rf-trees").value) || 200,
     knn_n_neighbors: Number($("train-knn-k").value) || 5,
     confidence_threshold: Number(userSettings.confidence_threshold ?? 0.8),
+    min_eval_accuracy: 0.50,
     allow_non_participant_split: $("chk-allow-sample-split").checked,
     activate_if_passed: $("chk-activate-if-passed").checked,
   };
@@ -1799,11 +1869,11 @@ async function init() {
   const cfgRes = await api("/api/config");
   if (cfgRes.ok) {
     appConfig = cfgRes.data;
-    const sel = $("train-letter-select");
-    sel.innerHTML = appConfig.alphabet
+    const staticOpts = appConfig.alphabet
       .filter((item) => !item.is_motion)
       .map((item) => `<option value="${esc(item.letter)}">ASL Letter ${esc(item.letter)} (${esc(item.difficulty)})</option>`)
       .join("");
+    $("train-letter-select").innerHTML = staticOpts;
     $("guide-alphabet-tbody").innerHTML = appConfig.alphabet
       .map(
         (item) => `<tr>
@@ -1845,13 +1915,6 @@ async function init() {
   $("btn-cam-start").addEventListener("click", () => startCamera());
   $("btn-cam-stop").addEventListener("click", stopCamera);
   $("btn-cam-switch").addEventListener("click", switchCamera);
-  $("btn-toggle-translate").addEventListener("click", () => {
-    if (!cameraRunning) {
-      toast("Start the camera first to begin translation.");
-      return;
-    }
-    setTranslating(!translating);
-  });
   $("chk-mirror").addEventListener("change", (e) => {
     userSettings.mirror_preview = e.target.checked;
     $("set-mirror").checked = e.target.checked;
@@ -1867,7 +1930,6 @@ async function init() {
     $("output-text").value = $("builder-textarea").value;
     syncBuilderText();
   });
-  $("btn-add-current").addEventListener("click", () => { if (lastAcceptedLabel) appendText(lastAcceptedLabel); });
   ["btn-space", "btn-b-space"].forEach((id) => $(id).addEventListener("click", () => appendText(" ")));
   ["btn-backspace", "btn-b-backspace"].forEach((id) => $(id).addEventListener("click", doBackspace));
   ["btn-undo", "btn-b-undo"].forEach((id) => $(id).addEventListener("click", doUndo));

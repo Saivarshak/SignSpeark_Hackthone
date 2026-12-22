@@ -1133,10 +1133,19 @@ class DatasetRepository:
         reader = csv.DictReader(io.StringIO(csv_text))
         if not reader.fieldnames:
             raise ValueError("CSV is missing a header row.")
-        required_cols = ["label", "participant_id"] + FEATURE_NAMES
-        missing = [c for c in required_cols if c not in reader.fieldnames]
-        if missing:
-            raise ValueError(f"CSV is missing required column(s): {', '.join(missing[:6])}")
+        fields = set(reader.fieldnames)
+        raw_xyz_names = [f"{axis}{i}" for i in range(21) for axis in ("x", "y", "z")]
+        has_norm = all(c in fields for c in FEATURE_NAMES)
+        has_raw_xyz = all(c in fields for c in raw_xyz_names)
+        if not has_norm and not has_raw_xyz:
+            raise ValueError(
+                "CSV must contain either normalized columns (lm0_x..lm20_z, handedness_code) "
+                "or raw 63 landmark columns (x0,y0,z0..x20,y20,z20)."
+            )
+        if "label" not in fields:
+            raise ValueError("CSV is missing required 'label' column.")
+
+        from backend.preprocessing import preprocess_landmarks as _preproc
 
         imported = 0
         skipped_duplicates = 0
@@ -1145,7 +1154,7 @@ class DatasetRepository:
         with self._lock, self._connect() as conn:
             for row_num, row in enumerate(reader, start=2):
                 label = (row.get("label") or "").strip().upper()
-                participant_id = (row.get("participant_id") or "").strip()
+                participant_id = (row.get("participant_id") or "csv-import-01").strip()
                 norm_ver = (row.get("normalization_version") or NORMALIZATION_VERSION).strip()
                 alpha_std = (row.get("alphabet_standard") or ALPHABET_STANDARD).strip()
                 handedness = (row.get("handedness") or "Unknown").strip()
@@ -1156,18 +1165,21 @@ class DatasetRepository:
                 if label not in allowed_labels or label in ASL_MOTION_LETTERS:
                     errors.append({"row": row_num, "error": f"Unsupported/motion label '{label}'."})
                     continue
-                if not participant_id:
-                    errors.append({"row": row_num, "error": "Missing participant_id."})
-                    continue
-                if norm_ver != NORMALIZATION_VERSION:
-                    errors.append({"row": row_num, "error": f"Incompatible normalization_version '{norm_ver}'."})
-                    continue
                 if alpha_std != ALPHABET_STANDARD:
                     errors.append({"row": row_num, "error": f"Incompatible alphabet_standard '{alpha_std}' (never mix ASL and ISL)."})
                     continue
 
+                raw_lms: list[list[float]] = []
                 try:
-                    vec = validate_feature_vector([float(row[c]) for c in FEATURE_NAMES])
+                    if has_raw_xyz:
+                        raw_lms = [[float(row[f"x{i}"]), float(row[f"y{i}"]), float(row[f"z{i}"])] for i in range(21)]
+                        vec, canon_hand, _scale = _preproc(raw_lms, handedness)
+                        handedness = canon_hand
+                    else:
+                        if norm_ver != NORMALIZATION_VERSION:
+                            errors.append({"row": row_num, "error": f"Incompatible normalization_version '{norm_ver}'."})
+                            continue
+                        vec = validate_feature_vector([float(row[c]) for c in FEATURE_NAMES])
                 except Exception as exc:
                     errors.append({"row": row_num, "error": f"Invalid feature values: {exc}"})
                     continue
@@ -1181,14 +1193,15 @@ class DatasetRepository:
                         """
                         INSERT INTO samples (
                             request_id, label, participant_id, handedness, lighting,
-                            camera_label, features_json, normalization_version,
-                            alphabet_standard, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            camera_label, raw_landmarks_json, features_json,
+                            normalization_version, alphabet_standard, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             req_id, label, participant_id,
                             handedness if handedness in ("Left", "Right", "Unknown") else "Unknown",
                             lighting[:32], camera_label[:80],
+                            json.dumps([[round(c, 6) for c in pt] for pt in raw_lms]) if raw_lms else "[]",
                             json.dumps([round(float(x), 8) for x in vec.tolist()]),
                             NORMALIZATION_VERSION, ALPHABET_STANDARD,
                             (row.get("created_at") or "").strip() or utc_now_iso(),

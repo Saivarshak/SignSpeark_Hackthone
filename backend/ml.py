@@ -408,8 +408,8 @@ class ModelManager:
             ]
             if under_min:
                 raise ModelTrainingError(
-                    f"Minimum gate not met ({self.settings.min_samples_per_class_gate} samples/letter required): "
-                    + ", ".join(under_min)
+                    f"Minimum gate not met ({self.settings.min_samples_per_class_gate} samples/letter required; "
+                    f"40–60 from ≥3 people recommended for strong accuracy): " + ", ".join(under_min)
                 )
 
             tr_idx, te_idx, split_mode, tr_parts, te_parts, warnings = _build_participant_split(
