@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SignSpeak — ASL Hand-Sign to Text Translator</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <!-- Left SaaS Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>
+            <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title">SignSpeak</div>
+          <div class="brand-sub">ASL Alphabet Translator</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="sidebar-section-label">Workspace</div>
+        <button type="button" class="nav-item active" data-page="translator">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+          </svg>
+          Live Translator
+        </button>
+
+        <button type="button" class="nav-item" data-page="dataset">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+          </svg>
+          Dataset Collection
+        </button>
+
+        <button type="button" class="nav-item" data-page="training">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/>
+          </svg>
+          Model Training
+        </button>
+
+        <button type="button" class="nav-item" data-page="builder">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>
+          </svg>
+          Word Builder
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button type="button" class="nav-item" data-page="help">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+          Help Center
+        </button>
+
+        <button type="button" class="nav-item" data-page="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          Settings
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="btn-mobile-menu" class="icon-btn mobile-menu-btn" aria-label="Open navigation menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <div class="topbar-title-wrap">
+            <h1 id="topbar-title" class="topbar-title">Live Translator</h1>
+            <div id="topbar-subtitle" class="topbar-subtitle">Real-time American Sign Language (ASL) alphabet recognition</div>
+          </div>
+        </div>
+
+        <div class="topbar-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input type="text" id="quick-search" placeholder="Jump to page (translator, train, help…)" aria-label="Quick navigation search">
+        </div>
+
+        <div class="topbar-right">
+          <span id="hdr-camera-badge" class="badge badge-neutral">Camera: off</span>
+          <span id="hdr-model-badge" class="badge badge-warn">Model: checking…</span>
+          <span class="badge badge-indigo hide-mobile">Local Only</span>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- Scope Notice -->
+        <div class="notice-bar" role="note">
+          <div>
+            <strong>SignSpeak Scope:</strong> <strong>American Sign Language (ASL)</strong> alphabet — <strong>24 static letters</strong> (A–I, K–Y) via normalized 21-point MediaPipe landmarks.
+            <strong>J and Z</strong> are motion-based: <em>Practice only — motion recognition unavailable.</em> No fake model or simulated predictions are shipped.
+          </div>
+          <span class="badge badge-neutral">Threshold: <strong id="scope-threshold-txt">80%</strong></span>
+        </div>
+
+        <!-- Shared Reusable Camera Card (mounted into Live Translator or Dataset Collection) -->
+        <div id="camera-card-host" class="hidden">
+          <section class="card" id="shared-camera-card" aria-label="Camera preview and hand landmarks">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Live Camera &amp; Hand Landmarks</h2>
+                <div class="card-desc">MediaPipe extracts 21 3D landmarks (x, y, z) + handedness locally.</div>
+              </div>
+              <div class="btn-group">
+                <span id="cam-tracking-badge" class="badge badge-neutral">Landmarks: 0/21</span>
+                <span id="cam-hand-badge" class="badge badge-neutral">Hand: —</span>
+                <span id="cam-tracker-badge" class="badge badge-neutral">Tracker: idle</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div style="display:flex;flex-wrap:wrap;gap:0.6rem;align-items:flex-end;margin-bottom:0.75rem;">
+                <div class="field" style="flex:1 1 180px;min-width:150px;">
+                  <label for="camera-select">Camera Device</label>
+                  <select id="camera-select">
+                    <option value="">Default camera</option>
+                  </select>
+                </div>
+                <div class="btn-group" style="flex-shrink:0;">
+                  <button type="button" id="btn-cam-start" class="btn btn-primary btn-sm">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                    Start Camera
+                  </button>
+                  <button type="button" id="btn-cam-stop" class="btn btn-danger btn-sm" disabled>Stop Camera</button>
+                  <button type="button" id="btn-cam-switch" class="btn btn-sm" title="Switch to next available camera">Switch Camera</button>
+                </div>
+              </div>
+
+              <div id="cam-error-box" class="alert alert-danger hidden" role="alert"></div>
+              <div id="tracker-error-box" class="alert alert-warn hidden" role="status"></div>
+
+              <div class="camera-stage">
+                <div class="camera-hud">
+                  <span class="hud-pill" id="overlay-state-chip">Camera stopped</span>
+                  <span class="hud-pill" id="overlay-fps-chip">0.0 FPS</span>
+                </div>
+                <div class="camera-placeholder" id="cam-placeholder">
+                  <div class="camera-placeholder-icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                    </svg>
+                  </div>
+                  <div>Click <strong>Start Camera</strong> to enable local hand tracking.</div>
+                  <div style="font-size:0.78rem;color:#94a3b8;margin-top:0.25rem;">Works on laptop webcams and mobile browsers (HTTPS required outside localhost).</div>
+                </div>
+                <video id="webcam-video" autoplay playsinline muted class="mirrored hidden"></video>
+                <canvas id="landmark-canvas" class="hidden"></canvas>
+              </div>
+
+              <div class="status-strip">
+                <div class="btn-group" style="gap:1rem;">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="chk-mirror" checked>
+                    Mirror preview
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="chk-overlay" checked>
+                    Show 21 landmarks
+                  </label>
+                </div>
+                <span id="cam-status-text">Status: stopped</span>
+              </div>
+
+              <!-- Live Virtual Hand Telemetry -->
+              <div class="telemetry-grid" aria-label="Live hand tracking telemetry">
+                <div class="tel-cell">
+                  <div class="tel-label">Detection Conf.</div>
+                  <div class="tel-val" id="tel-det-conf">—</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Orientation</div>
+                  <div class="tel-val" id="tel-orientation">—</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Fingers Extended</div>
+                  <div class="tel-val" id="tel-fingers">—</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Movement Speed</div>
+                  <div class="tel-val" id="tel-speed">0.00 /s</div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== PAGE 1: LIVE TRANSLATOR (Main Dashboard) ==================== -->
+        <section id="page-translator" class="page-view active" aria-label="Live Translator">
+          <!-- KPI Row -->
+          <div class="kpi-row">
+            <div class="kpi-card">
+              <div class="kpi-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value" id="kpi-model-state">Untrained</span>
+                <span class="badge badge-warn" id="kpi-model-pill">Setup needed</span>
+              </div>
+              <div class="kpi-label">Active Classifier</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value" id="kpi-total-samples">0</span>
+                <span class="badge badge-neutral" id="kpi-participants-pill">0 participants</span>
+                <span class="badge badge-indigo" id="kpi-recordings-pill">0 seq</span>
+              </div>
+              <div class="kpi-label">Static Samples &amp; Sequences</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value" id="kpi-latency">—</span>
+                <span class="badge badge-info" id="kpi-letters-pill">0 letters</span>
+              </div>
+              <div class="kpi-label">Last Inference Latency</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value" id="kpi-eval-acc">N/A</span>
+                <span class="badge badge-neutral" id="kpi-split-pill">No eval</span>
+              </div>
+              <div class="kpi-label">Held-Out Test Accuracy</div>
+            </div>
+          </div>
+
+          <div class="translator-grid">
+            <div id="translator-camera-slot"></div>
+
+            <div>
+              <!-- Prediction Card -->
+              <section class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Prediction &amp; Confidence</h2>
+                    <div class="card-desc">Rejects weak or ambiguous signs below threshold.</div>
+                  </div>
+                  <div class="btn-group">
+                    <span id="rec-state-badge" class="badge badge-warn">model_not_trained</span>
+                    <button type="button" id="btn-toggle-translate" class="btn btn-primary btn-sm">Start Translation</button>
+                  </div>
+                </div>
+                <div class="card-body">
+                  <div id="translator-model-alert" class="alert alert-warn">
+                    No trained model loaded yet. Go to <strong>Dataset Collection</strong> and <strong>Model Training</strong> to train your own ISL model.
+                  </div>
+
+                  <div class="prediction-hero">
+                    <div class="pred-kicker">Current Recognition</div>
+                    <div id="pred-display" class="pred-letter">—</div>
+                    <div id="pred-message" class="pred-msg">Waiting for camera and trained model.</div>
+                  </div>
+
+                  <div class="meter">
+                    <div class="meter-head">
+                      <span>Confidence Score (estimate, not guaranteed accuracy)</span>
+                      <strong id="pred-conf-val">—</strong>
+                    </div>
+                    <div class="progress"><div id="pred-conf-bar" class="progress-fill"></div></div>
+                  </div>
+
+                  <div class="meter">
+                    <div class="meter-head">
+                      <span>Top-2 Margin (ambiguity guard)</span>
+                      <strong id="pred-margin-val">—</strong>
+                    </div>
+                    <div class="progress"><div id="pred-margin-bar" class="progress-fill warn"></div></div>
+                  </div>
+
+                  <div class="meter">
+                    <div class="meter-head">
+                      <span>Stability Window (consecutive frames)</span>
+                      <strong id="pred-stable-val">0 / 7</strong>
+                    </div>
+                    <div class="progress"><div id="pred-stable-bar" class="progress-fill info"></div></div>
+                  </div>
+
+                  <div id="top-two-box" class="btn-group hidden" style="margin-bottom:0.65rem;"></div>
+
+                  <div class="status-strip">
+                    <div class="field" style="min-width:160px;flex:1;">
+                      <label for="active-model-select" style="margin-bottom:0.2rem;">Active Model</label>
+                      <select id="active-model-select" disabled>
+                        <option value="random_forest">Random Forest</option>
+                      </select>
+                    </div>
+                    <span id="latch-status" class="badge badge-neutral">Hold latch: ready</span>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Compact Word Builder Panel -->
+              <section class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Output &amp; Speech</h2>
+                    <div class="card-desc">Stable letters append automatically when enabled.</div>
+                  </div>
+                  <button type="button" id="btn-add-current" class="btn btn-primary btn-sm" disabled>+ Add Letter</button>
+                </div>
+                <div class="card-body">
+                  <div class="field" style="margin-bottom:0.5rem;">
+                    <label for="output-text">Translated Text (editable)</label>
+                    <textarea id="output-text" placeholder="Recognized letters appear here. Type or edit anytime…"></textarea>
+                  </div>
+
+                  <div class="status-strip" style="margin-top:0;margin-bottom:0.55rem;">
+                    <span id="char-count">0 characters</span>
+                    <div class="btn-group">
+                      <button type="button" id="btn-space" class="btn btn-sm">Space</button>
+                      <button type="button" id="btn-backspace" class="btn btn-sm">Backspace</button>
+                      <button type="button" id="btn-undo" class="btn btn-sm" disabled>Undo</button>
+                      <button type="button" id="btn-copy" class="btn btn-sm">Copy</button>
+                      <button type="button" id="btn-clear-text" class="btn btn-danger btn-sm">Clear</button>
+                    </div>
+                  </div>
+
+                  <div id="tts-status" class="alert alert-info hidden" role="status"></div>
+                  <div class="btn-group">
+                    <button type="button" id="btn-speak" class="btn btn-primary">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                      Speak
+                    </button>
+                    <button type="button" id="btn-stop-speak" class="btn">Stop</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-goto="builder">Open full Word Builder →</button>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- Active Practice Mode Panel (hidden until user clicks "Practice Sign") -->
+          <section id="practice-panel" class="card practice-panel hidden" aria-label="Practice Mode" style="margin-top:0.25rem;">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Practice Mode: <span id="practice-target-name">Letter L</span></h2>
+                <div class="card-desc">Hold the target ISL static hand pose steadily until recognized across consecutive frames.</div>
+              </div>
+              <div class="btn-group">
+                <span id="practice-status-badge" class="badge badge-indigo">Practicing</span>
+                <button type="button" id="btn-practice-next" class="btn btn-sm">Next Recommended</button>
+                <button type="button" id="btn-practice-close" class="btn btn-danger btn-sm">Exit Practice</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="two-col-grid" style="align-items:center;">
+                <div style="display:flex;gap:0.9rem;align-items:flex-start;">
+                  <div id="practice-svg-box" class="rec-svg-box" style="width:76px;height:76px;"></div>
+                  <div>
+                    <div id="practice-desc" style="font-size:0.9rem;font-weight:600;margin-bottom:0.25rem;"></div>
+                    <div id="practice-instructions" style="font-size:0.81rem;color:var(--text-secondary);"></div>
+                  </div>
+                </div>
+                <div>
+                  <div id="practice-feedback" class="practice-feedback info" role="status">Move your hand into the camera frame.</div>
+                  <div class="meter" style="margin-top:0.65rem;">
+                    <div class="meter-head">
+                      <span>Match Confidence</span>
+                      <strong id="practice-conf-val">—</strong>
+                    </div>
+                    <div class="progress"><div id="practice-conf-bar" class="progress-fill"></div></div>
+                  </div>
+                  <div class="meter" style="margin-bottom:0;">
+                    <div class="meter-head">
+                      <span>Stability to Complete</span>
+                      <strong id="practice-stable-val">0 / 7</strong>
+                    </div>
+                    <div class="progress"><div id="practice-stable-bar" class="progress-fill success"></div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Recommended Signs Section (all 26 ASL letters) -->
+          <section class="card" aria-label="Recommended Signs" style="margin-top:0.25rem;">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Recommended Signs — ASL Alphabet (A–Z)</h2>
+                <div class="card-desc">Unpracticed letters first, then frequently confused letters. J &amp; Z remain available for practice only.</div>
+              </div>
+              <div class="btn-group">
+                <input type="text" id="rec-filter-input" placeholder="Filter letter…" aria-label="Filter recommended letters" style="width:120px;padding:0.32rem 0.55rem;border:1px solid var(--border-strong);border-radius:8px;font-size:0.78rem;">
+                <span id="rec-trained-summary" class="badge badge-warn">Model needs training data</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="recommended-signs-grid" class="rec-grid"></div>
+            </div>
+          </section>
+
+          <!-- Learning Progress Section (SQLite Database Persisted) -->
+          <section class="card" aria-label="Learning Progress">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Learning Progress (Saved in Database)</h2>
+                <div class="card-desc">Persists across page refreshes and profile sign-ins in local SQLite (<code>data/signspeak.db</code>).</div>
+              </div>
+              <div class="btn-group">
+                <label for="profile-id-input" style="font-size:0.76rem;color:var(--text-muted);font-weight:600;">Profile:</label>
+                <input type="text" id="profile-id-input" value="default" maxlength="32" style="width:120px;padding:0.3rem 0.5rem;border:1px solid var(--border-strong);border-radius:8px;font-size:0.78rem;">
+                <button type="button" id="btn-switch-profile" class="btn btn-sm">Load</button>
+                <button type="button" id="btn-reset-progress" class="btn btn-danger btn-sm">Reset Progress</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="progress-grid">
+                <div class="kpi-row" style="grid-template-columns:repeat(3, minmax(0,1fr));margin-bottom:0;">
+                  <div class="kpi-card" style="padding:0.75rem 0.85rem;">
+                    <div class="kpi-value" id="prog-supported">24</div>
+                    <div class="kpi-label">Static Letters (+2 Practice)</div>
+                  </div>
+                  <div class="kpi-card" style="padding:0.75rem 0.85rem;">
+                    <div class="kpi-value" id="prog-practiced">0</div>
+                    <div class="kpi-label">Signs Practiced</div>
+                  </div>
+                  <div class="kpi-card" style="padding:0.75rem 0.85rem;">
+                    <div class="kpi-value" id="prog-mastered">0</div>
+                    <div class="kpi-label">Signs Mastered</div>
+                  </div>
+                </div>
+                <div>
+                  <div style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);margin-bottom:0.35rem;">Recent Practice Attempts</div>
+                  <ul id="recent-practice-list" class="recent-list">
+                    <li style="color:var(--text-muted);">No practice attempts yet. Click <strong>Practice</strong> on any ASL card above.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- ==================== PAGE 2: DATASET COLLECTION ==================== -->
+        <section id="page-dataset" class="page-view" aria-label="Dataset Collection">
+          <div class="translator-grid">
+            <div>
+              <div id="dataset-camera-slot"></div>
+
+              <section class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Capture Labelled ISL Samples</h2>
+                    <div class="card-desc">Target 40–60 varied samples per letter from ≥3 participants.</div>
+                  </div>
+                  <span id="collect-selected-badge" class="badge badge-indigo">Selected: C</span>
+                </div>
+                <div class="card-body">
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="train-participant-id">Anonymous Participant ID</label>
+                      <input type="text" id="train-participant-id" value="person-01" placeholder="person-01">
+                    </div>
+                    <div class="field">
+                      <label for="train-letter-select">ISL Sign / Letter</label>
+                      <select id="train-letter-select"></select>
+                    </div>
+                    <div class="field">
+                      <label for="train-lighting">Lighting Condition</label>
+                      <select id="train-lighting">
+                        <option value="normal">Normal indoor</option>
+                        <option value="bright">Bright light</option>
+                        <option value="dim">Dim light</option>
+                        <option value="backlit">Backlit</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="train-target-count">Burst Target</label>
+                      <input type="number" id="train-target-count" min="1" max="150" value="40">
+                    </div>
+                  </div>
+
+                  <div id="train-letter-note" class="alert alert-info" style="font-size:0.79rem;"></div>
+
+                  <div class="btn-group" style="margin-bottom:0.75rem;">
+                    <button type="button" id="btn-capture-burst" class="btn btn-primary">Start Burst Capture</button>
+                    <button type="button" id="btn-capture-one" class="btn">Capture Sample</button>
+                    <button type="button" id="btn-capture-stop" class="btn btn-danger" disabled>Stop Capture</button>
+                  </div>
+
+                  <div id="collect-progress-wrap" class="hidden" style="margin-bottom:0.75rem;">
+                    <div class="meter-head">
+                      <span id="collect-progress-msg">Capturing…</span>
+                      <strong id="collect-progress-count">0 / 40</strong>
+                    </div>
+                    <div class="progress"><div id="collect-progress-bar" class="progress-fill success"></div></div>
+                  </div>
+
+                  <div style="font-size:0.76rem;color:var(--text-muted);margin-bottom:0.35rem;">
+                    Select a letter (indigo border = recommended static single-hand ISL sign; green = ≥40 samples &amp; ≥3 participants):
+                  </div>
+                  <div id="train-letter-grid" class="letter-grid"></div>
+                </div>
+              </section>
+
+              <!-- Hand Movement Sequence Recorder -->
+              <section class="card" aria-label="Hand Movement Sequence Recorder">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Record Hand Movement Sequence</h2>
+                    <div class="card-desc">Captures timestamped X, Y, Z coordinates for all 21 landmarks across the complete gesture.</div>
+                  </div>
+                  <span id="mov-rec-badge" class="badge badge-neutral">Idle</span>
+                </div>
+                <div class="card-body">
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="mov-label-input">Sign / Gesture Label</label>
+                      <input type="text" id="mov-label-input" placeholder="e.g. J, Z, HELLO, WAVE" maxlength="40">
+                    </div>
+                    <div class="field">
+                      <label for="mov-type-select">Gesture Type</label>
+                      <select id="mov-type-select">
+                        <option value="dynamic" selected>Dynamic (movement sequence)</option>
+                        <option value="static">Static (held pose sequence)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="mov-participant-input">Participant ID</label>
+                      <input type="text" id="mov-participant-input" value="person-01" maxlength="32">
+                    </div>
+                  </div>
+
+                  <div class="btn-group" style="margin-bottom:0.75rem;">
+                    <button type="button" id="btn-mov-start" class="btn btn-primary btn-sm">Start Recording</button>
+                    <button type="button" id="btn-mov-pause" class="btn btn-sm" disabled>Pause</button>
+                    <button type="button" id="btn-mov-resume" class="btn btn-sm" disabled>Resume</button>
+                    <button type="button" id="btn-mov-stop" class="btn btn-danger btn-sm" disabled>Stop &amp; Save</button>
+                    <button type="button" id="btn-mov-reset" class="btn btn-sm" disabled>Reset</button>
+                  </div>
+
+                  <div class="telemetry-grid" style="margin-top:0;">
+                    <div class="tel-cell">
+                      <div class="tel-label">Recording Timer</div>
+                      <div class="tel-val" id="mov-timer">0.0 s</div>
+                    </div>
+                    <div class="tel-cell">
+                      <div class="tel-label">Detected Frames</div>
+                      <div class="tel-val" id="mov-frame-count">0</div>
+                    </div>
+                    <div class="tel-cell">
+                      <div class="tel-label">Dropped (No Hand)</div>
+                      <div class="tel-val" id="mov-dropped-count">0</div>
+                    </div>
+                    <div class="tel-cell">
+                      <div class="tel-label">Saved Sequences</div>
+                      <div class="tel-val" id="mov-saved-total">0</div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <div>
+              <section class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Dataset Summary &amp; Backup</h2>
+                    <div class="card-desc">Stored locally in SQLite (<code>data/signspeak.db</code>).</div>
+                  </div>
+                  <div class="btn-group">
+                    <a href="/api/dataset/export.csv" class="btn btn-sm" download>Export CSV</a>
+                    <label for="import-csv-input" class="btn btn-sm" style="margin:0;">Import CSV</label>
+                    <input type="file" id="import-csv-input" accept=".csv,text/csv" class="hidden">
+                    <button type="button" id="btn-delete-letter" class="btn btn-danger btn-sm">Delete Letter</button>
+                    <button type="button" id="btn-reset-dataset" class="btn btn-danger btn-sm">Reset All</button>
+                  </div>
+                </div>
+                <div class="card-body">
+                  <div class="kpi-row" style="grid-template-columns:repeat(2, minmax(0,1fr));margin-bottom:0.85rem;">
+                    <div class="kpi-card" style="padding:0.7rem 0.85rem;">
+                      <div class="kpi-value" id="ds-total">0</div>
+                      <div class="kpi-label">Total Samples (v<span id="ds-version">0</span>)</div>
+                    </div>
+                    <div class="kpi-card" style="padding:0.7rem 0.85rem;">
+                      <div class="kpi-value"><span id="ds-letters">0</span> / <span id="ds-participants">0</span></div>
+                      <div class="kpi-label">Active Letters / Participants</div>
+                    </div>
+                    <div class="kpi-card" style="padding:0.7rem 0.85rem;">
+                      <div class="kpi-value" style="font-size:0.95rem;" id="ds-db-status">Checking…</div>
+                      <div class="kpi-label">Database Storage Status</div>
+                    </div>
+                    <div class="kpi-card" style="padding:0.7rem 0.85rem;">
+                      <div class="kpi-value" style="font-size:0.95rem;" id="ds-valid-status">Checking…</div>
+                      <div class="kpi-label">Dataset Validation Status</div>
+                    </div>
+                  </div>
+
+                  <div id="ds-warnings"></div>
+
+                  <h3 style="font-size:0.84rem;margin:0.7rem 0 0.35rem;">Participant Counts</h3>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Participant</th><th class="num">Samples</th><th class="num">Letters</th><th>Action</th></tr></thead>
+                      <tbody id="participants-tbody">
+                        <tr><td colspan="4" style="text-align:center;color:var(--text-muted);">No samples collected yet.</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+
+              <section class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Recent Samples (63 Raw Landmarks)</h2>
+                    <div class="card-desc">View exact 21×3 coordinates, update label/participant, or delete samples.</div>
+                  </div>
+                  <button type="button" id="btn-refresh-samples" class="btn btn-sm">Refresh</button>
+                </div>
+                <div class="card-body">
+                  <div id="sample-detail-panel" class="alert alert-info hidden" style="font-size:0.78rem;margin-bottom:0.75rem;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+                      <strong id="sample-detail-title">Sample #—</strong>
+                      <button type="button" id="btn-sample-detail-close" class="btn btn-sm">Close</button>
+                    </div>
+                    <pre id="sample-detail-pre" style="max-height:160px;overflow:auto;background:#fff;border:1px solid var(--border);border-radius:8px;padding:0.5rem;margin:0;font-size:0.72rem;"></pre>
+                  </div>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>ID</th><th>Letter</th><th>Participant</th><th>Hand</th><th>Light</th><th>Actions</th></tr></thead>
+                      <tbody id="recent-samples-tbody">
+                        <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:1rem;">No samples saved yet.</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Recorded Movements Library + Playback -->
+              <section class="card" aria-label="Recorded Movement Sequences">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Recorded Movement Library</h2>
+                    <div class="card-desc">Static &amp; dynamic sequences persisted in SQLite. Replay, rename, download JSON, or delete.</div>
+                  </div>
+                  <button type="button" id="btn-refresh-recordings" class="btn btn-sm">Refresh</button>
+                </div>
+                <div class="card-body">
+                  <div id="replay-panel" class="hidden" style="margin-bottom:0.85rem;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.45rem;">
+                      <strong id="replay-title" style="font-size:0.88rem;">Playback</strong>
+                      <button type="button" id="btn-replay-close" class="btn btn-sm">Close</button>
+                    </div>
+                    <div class="replay-box">
+                      <canvas id="replay-canvas" width="480" height="320"></canvas>
+                    </div>
+                    <div class="btn-group" style="margin-top:0.5rem;">
+                      <button type="button" id="btn-replay-toggle" class="btn btn-primary btn-sm">Play</button>
+                      <input type="range" id="replay-scrubber" min="0" max="0" value="0" style="flex:1;accent-color:var(--indigo-bright);">
+                      <span id="replay-frame-info" style="font-size:0.78rem;color:var(--text-muted);">Frame 0/0</span>
+                    </div>
+                  </div>
+
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Label</th><th>Type</th><th class="num">Frames</th><th class="num">Duration</th><th>Actions</th></tr></thead>
+                      <tbody id="recordings-tbody">
+                        <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:1rem;">No movement recordings saved yet.</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 3: MODEL TRAINING ==================== -->
+        <section id="page-training" class="page-view" aria-label="Model Training">
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Train &amp; Evaluate Classifiers</h2>
+                <div class="card-desc">Trains Random Forest and/or scaled KNN using participant-independent splits whenever possible.</div>
+              </div>
+              <span id="train-model-state" class="badge badge-warn">model_not_trained</span>
+            </div>
+            <div class="card-body">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="train-model-choice">Classifier(s)</label>
+                  <select id="train-model-choice">
+                    <option value="both" selected>Both (Random Forest &amp; KNN)</option>
+                    <option value="random_forest">Random Forest only</option>
+                    <option value="knn">KNN only (StandardScaler)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="train-test-participants">Test Participant ID(s)</label>
+                  <input type="text" id="train-test-participants" placeholder="Auto participant-independent split">
+                </div>
+                <div class="field">
+                  <label for="train-rf-trees">Random Forest Trees</label>
+                  <input type="number" id="train-rf-trees" min="20" max="1000" value="200">
+                </div>
+                <div class="field">
+                  <label for="train-knn-k">KNN Neighbors (k)</label>
+                  <input type="number" id="train-knn-k" min="1" max="25" value="5">
+                </div>
+              </div>
+
+              <label class="toggle-row" style="margin-bottom:0.45rem;">
+                <input type="checkbox" id="chk-activate-if-passed" checked>
+                Activate new version automatically <strong>only if</strong> held-out evaluation accuracy passes minimum gate (≥60%).
+              </label>
+              <label class="toggle-row" style="margin-bottom:0.85rem;">
+                <input type="checkbox" id="chk-allow-sample-split">
+                Allow non-participant-independent sample split when fewer than 2 participants exist (explicitly flagged in results).
+              </label>
+
+              <div class="btn-group">
+                <button type="button" id="btn-train-models" class="btn btn-primary">Train New Version</button>
+                <button type="button" id="btn-download-metrics" class="btn hidden">Download Metrics JSON</button>
+                <a id="btn-download-model" href="/api/models/export" class="btn hidden" download>Download Active Model (.joblib)</a>
+              </div>
+
+              <div id="train-feedback" class="alert alert-info hidden" style="margin-top:0.85rem;" role="status"></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Versioned Model Registry (SQLite)</h2>
+                <div class="card-desc">Each training run saves an immutable bundle under <code>models/versions/</code> without overwriting the active model.</div>
+              </div>
+            </div>
+            <div class="card-body" style="padding:0;">
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Version Tag</th><th>Type</th><th>Letters</th><th class="num">Test Acc</th><th class="num">Val Acc</th><th class="num">Macro F1</th><th>Status</th><th>Action</th></tr></thead>
+                  <tbody id="versions-tbody">
+                    <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:1rem;">No versioned model artifacts saved yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Evaluation Metrics &amp; Confusion Matrix</h2>
+                <div class="card-desc">Actual held-out metrics only — zero fabricated scores.</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="metrics-container">
+                <div style="font-size:0.86rem;color:var(--text-muted);">
+                  No trained model metrics yet. Collect at least 10 samples per letter across ≥2 ISL letters (40–60 from ≥3 people recommended), then click <strong>Train Model</strong>.
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Dynamic Temporal Gesture Model -->
+          <section class="card" aria-label="Dynamic Temporal Gesture Model">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Dynamic Gesture Temporal Model (Movement Sequences)</h2>
+                <div class="card-desc">Trains a sequence-normalized MLP classifier (<code>temporal_seq16_pose_traj_v1</code>) on recorded dynamic hand movements.</div>
+              </div>
+              <span id="dyn-model-state" class="badge badge-warn">dynamic_model_not_trained</span>
+            </div>
+            <div class="card-body">
+              <div id="dyn-model-summary" class="alert alert-info" style="font-size:0.82rem;">
+                Record at least 3 movement sequences per gesture across ≥2 dynamic labels (e.g., <code>J</code>, <code>Z</code>, <code>WAVE</code>) in <strong>Dataset Collection</strong>.
+              </div>
+              <div class="btn-group" style="margin-bottom:0.75rem;">
+                <button type="button" id="btn-train-dynamic" class="btn btn-primary">Train Dynamic Model</button>
+              </div>
+              <div id="dyn-metrics-container" style="font-size:0.84rem;color:var(--text-muted);">
+                No dynamic temporal model trained yet.
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- ==================== PAGE 4: WORD BUILDER ==================== -->
+        <section id="page-builder" class="page-view" aria-label="Word Builder">
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Sentence Editor</h2>
+                  <div class="card-desc">Synced directly with the Live Translator output panel.</div>
+                </div>
+                <span id="builder-counts" class="badge badge-neutral">0 words · 0 chars</span>
+              </div>
+              <div class="card-body">
+                <div class="field" style="margin-bottom:0.75rem;">
+                  <label for="builder-textarea">Composed Text</label>
+                  <textarea id="builder-textarea" class="editor-lg" placeholder="Build words by signing in Live Translator or tapping letters on the right…"></textarea>
+                </div>
+
+                <div class="btn-group">
+                  <button type="button" id="btn-b-space" class="btn btn-sm">Space</button>
+                  <button type="button" id="btn-b-backspace" class="btn btn-sm">Backspace</button>
+                  <button type="button" id="btn-b-undo" class="btn btn-sm" disabled>Undo</button>
+                  <button type="button" id="btn-b-copy" class="btn btn-sm">Copy</button>
+                  <button type="button" id="btn-b-clear" class="btn btn-danger btn-sm">Clear</button>
+                  <button type="button" id="btn-b-speak" class="btn btn-primary btn-sm">Speak Text</button>
+                  <button type="button" id="btn-b-stop" class="btn btn-sm">Stop Speech</button>
+                </div>
+                <div id="builder-tts-status" class="alert alert-info hidden" style="margin-top:0.75rem;" role="status"></div>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Manual Fingerspelling Keyboard</h2>
+                  <div class="card-desc">Indigo keys are included in your currently trained model. Useful for repeating letters intentionally.</div>
+                </div>
+              </div>
+              <div class="card-body">
+                <div id="manual-letter-keys" class="manual-keys" style="gap:0.45rem;"></div>
+                <hr class="divider">
+                <div style="font-size:0.8rem;color:var(--text-muted);">
+                  <strong>Tip for repeated letters:</strong> While holding a sign in Live Translator, the hold latch prevents accidental repeats (e.g., <code>AAAA</code>).
+                  To enter <code>AA</code>, lower your hand briefly to re-arm, or click the letter key / <strong>+ Add Letter</strong> button.
+                </div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 5: SETTINGS ==================== -->
+        <section id="page-settings" class="page-view" aria-label="Settings">
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Recognition &amp; Camera Preferences</h2>
+                  <div class="card-desc">Saved persistently in SQLite via <code>/api/settings</code>.</div>
+                </div>
+              </div>
+              <div class="card-body">
+                <div class="form-grid" style="grid-template-columns:1fr;">
+                  <div class="field">
+                    <label for="set-facing">Preferred Mobile Camera Facing</label>
+                    <select id="set-facing">
+                      <option value="user">Front (selfie)</option>
+                      <option value="environment">Rear (environment)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-confidence">Confidence Threshold: <strong id="set-conf-lbl">80%</strong></label>
+                    <input type="range" id="set-confidence" min="0.50" max="0.95" step="0.05" value="0.80">
+                  </div>
+                  <div class="field">
+                    <label for="set-margin">Top-2 Margin Threshold: <strong id="set-margin-lbl">10%</strong></label>
+                    <input type="range" id="set-margin" min="0.05" max="0.40" step="0.05" value="0.10">
+                  </div>
+                  <div class="field">
+                    <label for="set-frames">Temporal Stability Frames</label>
+                    <input type="number" id="set-frames" min="3" max="20" value="7">
+                  </div>
+                </div>
+
+                <label class="toggle-row" style="margin-bottom:0.45rem;">
+                  <input type="checkbox" id="set-auto-insert" checked>
+                  Auto-insert stable recognized letters into text output
+                </label>
+                <label class="toggle-row" style="margin-bottom:0.45rem;">
+                  <input type="checkbox" id="set-mirror" checked>
+                  Mirror local webcam preview horizontally
+                </label>
+                <label class="toggle-row">
+                  <input type="checkbox" id="set-overlay" checked>
+                  Draw 21 MediaPipe hand landmarks over video
+                </label>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Speech Synthesis Preferences</h2>
+                  <div class="card-desc">Uses browser <code>SpeechSynthesis</code> API (no paid cloud API).</div>
+                </div>
+              </div>
+              <div class="card-body">
+                <div class="form-grid" style="grid-template-columns:1fr;">
+                  <div class="field">
+                    <label for="tts-lang">Speech Language</label>
+                    <select id="tts-lang">
+                      <option value="en-IN" selected>English (India) — en-IN</option>
+                      <option value="en-US">English (US) — en-US</option>
+                      <option value="en-GB">English (UK) — en-GB</option>
+                      <option value="hi-IN">Hindi (India) — hi-IN</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="tts-voice">Voice</label>
+                    <select id="tts-voice"><option value="">Browser default</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="tts-rate">Speech Rate: <strong id="tts-rate-lbl">1.0x</strong></label>
+                    <input type="range" id="tts-rate" min="0.6" max="1.6" step="0.1" value="1.0">
+                  </div>
+                  <div class="field">
+                    <label for="tts-pitch">Speech Pitch: <strong id="tts-pitch-lbl">1.0</strong></label>
+                    <input type="range" id="tts-pitch" min="0.5" max="1.5" step="0.1" value="1.0">
+                  </div>
+                </div>
+                <div class="btn-group">
+                  <button type="button" id="btn-test-voice" class="btn btn-sm">Test Voice</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div class="card">
+            <div class="card-body" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;">
+              <span style="font-size:0.84rem;color:var(--text-muted);">Settings persist across browser reloads in the local SQLite database.</span>
+              <div class="btn-group">
+                <button type="button" id="btn-reset-settings" class="btn btn-danger">Reset Settings</button>
+                <button type="button" id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE 6: HELP CENTER ==================== -->
+        <section id="page-help" class="page-view" aria-label="Help Center">
+          <section class="card">
+            <div class="card-header"><h2 class="card-title">System Architecture &amp; Pipeline</h2></div>
+            <div class="card-body">
+              <div class="arch-flow">
+                <div class="arch-step"><strong>1. Browser Camera</strong>Laptop webcam or mobile browser via <code>getUserMedia</code>. Video stays on device.</div>
+                <div class="arch-step"><strong>2. MediaPipe Hand Landmarker</strong>Extracts 21 3D landmarks (x, y, z) + handedness locally via WASM.</div>
+                <div class="arch-step"><strong>3. Preprocessing (64 floats)</strong>Wrist-relative &amp; palm-scale normalized; preserves orientation &amp; depth.</div>
+                <div class="arch-step"><strong>4. FastAPI + RF / KNN</strong>Pydantic validation, SQLite storage, Joblib models &amp; stale invalidation.</div>
+                <div class="arch-step"><strong>5. Reliability &amp; Speech</strong>80% conf + 10% margin + 7-frame stability + hold latch → Text &amp; TTS.</div>
+              </div>
+              <p style="font-size:0.83rem;color:var(--text-muted);margin-bottom:0;">
+                API documentation: <a href="/docs" target="_blank" rel="noopener"><code>/docs</code> (Swagger UI)</a> · <a href="/redoc" target="_blank" rel="noopener"><code>/redoc</code></a>
+              </p>
+            </div>
+          </section>
+
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header"><h2 class="card-title">Problem Statement 8 Limitations (Honest)</h2></div>
+              <div class="card-body" style="font-size:0.84rem;">
+                <ul style="padding-left:1.15rem;margin:0;">
+                  <li style="margin-bottom:0.45rem;"><strong>Lighting &amp; background:</strong> MediaPipe extracts 21 landmarks instead of raw pixels, reducing background sensitivity — but poor lighting, blur, or backlighting can still degrade tracking.</li>
+                  <li style="margin-bottom:0.45rem;"><strong>Different hand shapes:</strong> Landmark scale normalization helps, and collecting samples from ≥3 participants with left/right hand tracking improves generalization.</li>
+                  <li style="margin-bottom:0.45rem;"><strong>Similar-looking signs:</strong> Default 80% confidence, 10% top-2 margin, and 7-frame stability reject ambiguous predictions; confusion matrix reveals confused pairs.</li>
+                  <li><strong>Movement-based signs:</strong> This MVP recognizes static single-hand poses only. Motion/two-hand letters are explicitly flagged unsupported below.</li>
+                </ul>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-header"><h2 class="card-title">Camera &amp; Mobile Troubleshooting</h2></div>
+              <div class="card-body" style="font-size:0.84rem;">
+                <ul style="padding-left:1.15rem;margin:0;">
+                  <li style="margin-bottom:0.45rem;"><strong>Permission denied:</strong> Allow camera access in browser site settings and click <strong>Start Camera</strong> again.</li>
+                  <li style="margin-bottom:0.45rem;"><strong>Camera in use:</strong> Close Zoom, Teams, Camera app, or other browser tabs holding the webcam.</li>
+                  <li style="margin-bottom:0.45rem;"><strong>Mobile browser mode:</strong> Open the app directly on your phone; <strong>HTTPS is required</strong> for remote LAN/hosted camera access (<code>localhost</code> works on the same device).</li>
+                  <li><strong>Phone as laptop webcam:</strong> Streaming a phone camera directly into a separate laptop browser requires a separate WebRTC signalling server or app (not bundled here).</li>
+                </ul>
+              </div>
+            </section>
+          </div>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">ASL Alphabet Reference Chart &amp; Status</h2>
+                <div class="card-desc">24 static letters (A–I, K–Y) + 2 motion letters (J, Z: practice only). Source: public-domain wpclipart.com chart.</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div style="text-align:center;margin-bottom:1rem;background:#fff;border:1px solid var(--border);border-radius:12px;padding:0.75rem;">
+                <img src="/assets/asl_alphabet_chart.jpg" alt="American Sign Language (ASL) Alphabet Reference Chart" style="max-width:100%;height:auto;max-height:440px;border-radius:8px;">
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Letter</th><th>Recognition Type</th><th>Instructions / Notes</th></tr></thead>
+                  <tbody id="guide-alphabet-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <div><strong>SignSpeak</strong> — Minimalist static ISL fingerspelling MVP. Not a substitute for a qualified interpreter.</div>
+        <div>Local SQLite &amp; Joblib storage · No raw video uploaded</div>
+      </footer>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

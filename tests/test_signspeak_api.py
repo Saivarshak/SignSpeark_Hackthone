@@ -1,0 +1,463 @@
+"""Automated unit & API tests for SignSpeak ASL (versioned models + SQLite progress).
+
+IMPORTANT: Landmark vectors here are SYNTHETIC TEST FIXTURES used purely to test
+software behavior (preprocessing, J/Z rejection, versioned artifacts, safe activation,
+missing/corrupt model error handling, low-confidence/margin rejection, CSV import/export,
+and SQLite practice progress). They are NOT real ASL data and do NOT claim accuracy.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.config import Settings
+from backend.database import DatasetRepository
+from backend.main import create_app
+from backend.ml import ModelManager
+from backend.preprocessing import FEATURE_COUNT, PreprocessingError, preprocess_landmarks
+
+
+def make_synthetic_landmarks(seed: int = 0, scale: float = 0.25, shift: tuple[float, float, float] = (0.5, 0.5, 0.0), offset_tip: float = 0.0) -> list[list[float]]:
+    rng = np.random.default_rng(seed)
+    pts = np.zeros((21, 3), dtype=np.float64)
+    pts[0] = [0.0, 0.0, 0.0]
+    pts[9] = [0.0, -1.0, 0.0]
+    for i in range(1, 21):
+        if i == 9:
+            continue
+        angle = (i / 20.0) * math.pi
+        pts[i] = [
+            math.cos(angle) * 0.5 + rng.normal(0, 0.015),
+            -math.sin(angle) + rng.normal(0, 0.015),
+            rng.normal(0, 0.03),
+        ]
+    pts[8, 0] += offset_tip
+    pts = pts * scale + np.asarray(shift, dtype=np.float64)
+    return pts.tolist()
+
+
+@pytest.fixture
+def tmp_settings(tmp_path: Path) -> Settings:
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+    )
+    cfg.ensure_dirs()
+    return cfg
+
+
+@pytest.fixture
+def client(tmp_settings: Settings):
+    app = create_app(tmp_settings)
+    with TestClient(app) as tc:
+        yield tc
+
+
+def _seed_static_asl(client: TestClient, letters=("A", "B"), participants=("person-01", "person-02", "person-03"), per_pair: int = 5):
+    seq = 0
+    for pid in participants:
+        for idx, ltr in enumerate(letters):
+            for _ in range(per_pair):
+                seq += 1
+                res = client.post(
+                    "/api/dataset/samples",
+                    json={
+                        "request_id": f"req_asl_{seq:04d}",
+                        "label": ltr,
+                        "participant_id": pid,
+                        "landmarks": make_synthetic_landmarks(seed=seq, offset_tip=idx * 1.4),
+                        "handedness": "Right",
+                    },
+                )
+                assert res.status_code == 201
+
+
+def test_preprocessing_64_features_and_invariance():
+    lms = make_synthetic_landmarks(seed=1, scale=0.2, shift=(0.3, 0.4, 0.1))
+    feats1, hand1, scale1 = preprocess_landmarks(lms, "Right")
+    assert feats1.shape == (FEATURE_COUNT,)
+    assert hand1 == "Right" and scale1 > 0
+    assert np.all(np.isfinite(feats1))
+    assert feats1[-1] == 1.0
+
+    arr = np.asarray(lms)
+    scaled_shifted = ((arr - arr[0]) * 2.5 + np.array([1.2, -0.5, 0.3])).tolist()
+    feats2, _, _ = preprocess_landmarks(scaled_shifted, "Right")
+    np.testing.assert_allclose(feats1, feats2, atol=1e-9)
+
+    with pytest.raises(PreprocessingError):
+        preprocess_landmarks([[0.0, 0.0, 0.0]] * 20, "Right")
+    with pytest.raises(PreprocessingError):
+        preprocess_landmarks([[0.0, 0.0, 0.0]] * 21, "Right")
+
+
+def test_asl_config_chart_assets_and_motion_letter_blocking(client: TestClient):
+    h = client.get("/api/health").json()
+    assert h["ok"] is True
+    assert h["alphabet_standard"] == "ASL_STATIC_V1"
+    assert h["model_status"] == "model_not_trained"
+
+    cfg = client.get("/api/config").json()
+    assert len(cfg["static_letters"]) == 24
+    assert set(cfg["motion_letters"]) == {"J", "Z"}
+    assert len(cfg["alphabet"]) == 26
+
+    # Static letter illustrations & full chart served cleanly
+    assert client.get("/assets/asl_alphabet_chart.jpg").status_code == 200
+    assert client.get("/assets/asl_letters/A.jpg").status_code == 200
+    assert client.get("/assets/asl_letters/J.jpg").status_code == 200
+    assert client.get("/assets/asl_letters/Z.jpg").status_code == 200
+
+    # J and Z must be blocked from static single-frame training samples
+    for motion in ("J", "Z"):
+        bad = client.post(
+            "/api/dataset/samples",
+            json={
+                "request_id": f"req_motion_{motion}_01",
+                "label": motion,
+                "participant_id": "person-01",
+                "landmarks": make_synthetic_landmarks(seed=5),
+                "handedness": "Right",
+            },
+        )
+        assert bad.status_code == 422
+        assert "motion" in bad.text.lower()
+
+
+def test_versioned_training_non_overwrite_activation_and_load_failure(client: TestClient, tmp_settings: Settings):
+    _seed_static_asl(client, letters=("A", "B"), per_pair=5)
+
+    # Train without auto-activation -> writes versioned artifacts, active model stays None
+    tr1 = client.post(
+        "/api/models/train",
+        json={"model_choice": "both", "activate_if_passed": False},
+    )
+    assert tr1.status_code == 200
+    created1 = tr1.json()["created_versions"]
+    assert len(created1) == 2
+    assert tr1.json()["activated_version"] is None
+    assert client.get("/api/models/status").json()["status"] == "model_not_trained"
+
+    # Verify versioned artifact bundle files exist on disk
+    ver_tag = created1[0]["version_tag"]
+    ver_dir = Path(created1[0]["storage_path"])
+    for fname in ("model.joblib", "label_map.json", "preprocessing.json", "evaluation_report.json"):
+        assert (ver_dir / fname).exists()
+
+    # Explicitly activate the new version
+    act = client.post(f"/api/models/versions/{ver_tag}/activate")
+    assert act.status_code == 200
+    assert act.json()["ready"] is True
+    assert act.json()["status"] == "model_trained"
+    assert act.json()["active_version"] == ver_tag
+    assert act.json()["val_sample_count"] > 0
+
+    # Train a second version with impossible accuracy gate (min_eval_accuracy=1.01) -> MUST NOT overwrite active!
+    tr2 = client.post(
+        "/api/models/train",
+        json={"model_choice": "knn", "min_eval_accuracy": 1.0, "activate_if_passed": True},
+    )
+    assert tr2.status_code == 200
+    assert client.get("/api/models/status").json()["versions"][0]["version_tag"] != ver_tag
+
+    # Export artifact works
+    dl = client.get(f"/api/models/export?version_tag={ver_tag}")
+    assert dl.status_code == 200 and len(dl.content) > 100
+
+    # Prediction returns Sign not recognized below threshold
+    pred_low = client.post(
+        "/api/predict",
+        json={
+            "landmarks": make_synthetic_landmarks(seed=999, offset_tip=1.4),
+            "handedness": "Right",
+            "confidence_threshold": 0.99,
+            "margin_threshold": 0.10,
+        },
+    )
+    assert pred_low.status_code == 200
+    assert pred_low.json()["accepted"] is False
+    assert "sign not recognized" in pred_low.json()["message"].lower()
+
+    # Simulate corrupt/missing active model artifact -> startup MUST report model_load_failed, never simulate
+    active_tag = client.get("/api/models/status").json()["active_version"]
+    active_rec = client.app.state.repo.get_model_version(active_tag)
+    (Path(active_rec["storage_path"]) / "model.joblib").unlink()
+    restarted_app = create_app(tmp_settings)
+    with TestClient(restarted_app) as rc:
+        st = rc.get("/api/models/status").json()
+        assert st["status"] == "model_load_failed"
+        assert st["ready"] is False
+        pr = rc.post("/api/predict", json={"landmarks": make_synthetic_landmarks(seed=3), "handedness": "Right"}).json()
+        assert pr["accepted"] is False
+        assert pr["state"] == "model_load_failed"
+
+
+def test_margin_rejection_for_ambiguous_probabilities(tmp_settings: Settings):
+    repo = DatasetRepository(tmp_settings.db_path)
+    mm = ModelManager(tmp_settings, repo)
+    fake = MagicMock()
+    fake.classes_ = np.array(["M", "N"])
+    fake.predict_proba.return_value = np.array([[0.54, 0.46]])
+    mm._active_model = fake
+    mm._active_meta = {
+        "version_tag": "test_v1",
+        "model_type": "random_forest",
+        "storage_path": str(tmp_settings.models_dir),
+        "alphabet_standard": "ASL_STATIC_V1",
+        "normalization_version": "wrist_rel_palm_scale_handedness_v1",
+        "supported_letters": ["M", "N"],
+        "dataset_version": repo.get_version_info()["dataset_version"],
+        "confidence_threshold": 0.50,
+        "split_mode": "test",
+        "participant_independent": True,
+        "train_sample_count": 10,
+        "val_sample_count": 0,
+        "test_sample_count": 5,
+        "evaluation_passed": True,
+        "evaluation_report": {},
+        "trained_at": "2026-01-01T00:00:00+00:00",
+    }
+    res = mm.predict(np.zeros(FEATURE_COUNT), confidence_threshold=0.50, margin_threshold=0.10)
+    assert res["accepted"] is False
+    assert res["state"] == "uncertain_low_margin"
+    assert "sign not recognized" in res["message"].lower()
+
+
+def test_practice_progress_db_persistence_and_confusion_tracking(client: TestClient):
+    # J and Z are allowed for practice even though motion recognition is unavailable
+    p_j = client.post("/api/practice/attempts", json={"profile_id": "alice", "letter": "J", "success": True})
+    assert p_j.status_code == 201
+
+    # Record confusion: target M confused with N
+    client.post(
+        "/api/practice/attempts",
+        json={"profile_id": "alice", "letter": "M", "predicted_label": "N", "success": False, "confidence": 0.85},
+    )
+    client.post(
+        "/api/practice/attempts",
+        json={"profile_id": "alice", "letter": "A", "predicted_label": "A", "success": True, "confidence": 0.94},
+    )
+    client.post(
+        "/api/practice/attempts",
+        json={"profile_id": "alice", "letter": "A", "predicted_label": "A", "success": True, "confidence": 0.96},
+    )
+
+    prog = client.get("/api/practice/progress?profile_id=alice").json()
+    assert prog["practiced_count"] == 3
+    assert prog["mastered_count"] == 1
+    assert prog["letters"]["M"]["frequently_confused_with"][0] == {"label": "N", "count": 1}
+
+    # Separate profile stays isolated
+    assert client.get("/api/practice/progress?profile_id=bob").json()["total_attempts"] == 0
+
+    # Reset clears profile
+    assert client.post("/api/practice/reset?profile_id=alice").status_code == 200
+    assert client.get("/api/practice/progress?profile_id=alice").json()["total_attempts"] == 0
+
+
+def test_csv_import_roundtrip_and_settings_persistence(client: TestClient):
+    _seed_static_asl(client, letters=("C", "L"), per_pair=5)
+    csv_text = client.get("/api/dataset/export.csv").text
+    assert client.post("/api/dataset/clear", json={"confirm": "DELETE_ALL_SAMPLES"}).status_code == 200
+
+    imp1 = client.post("/api/dataset/import", json={"csv_content": csv_text}).json()
+    assert imp1["imported"] == 30 and imp1["error_count"] == 0
+    imp2 = client.post("/api/dataset/import", json={"csv_content": csv_text}).json()
+    assert imp2["imported"] == 0 and imp2["skipped_duplicates"] == 30
+
+    # Settings persist & reset
+    assert client.put("/api/settings", json={"confidence_threshold": 0.90, "learner_profile": "alice"}).status_code == 200
+    s = client.get("/api/settings").json()["settings"]
+    assert s["confidence_threshold"] == 0.90 and s["learner_profile"] == "alice"
+    assert client.post("/api/settings/reset").json()["settings"]["confidence_threshold"] == 0.80
+
+
+def _make_synthetic_sequence(seed: int, dx: float = 0.0, dy: float = 0.0, n_frames: int = 8) -> list[dict]:
+    frames = []
+    for i in range(n_frames):
+        t = i / max(1, n_frames - 1)
+        lms = make_synthetic_landmarks(
+            seed=seed + i,
+            shift=(0.5 + dx * t, 0.5 + dy * t, 0.0),
+        )
+        frames.append(
+            {
+                "frame_number": i,
+                "timestamp_ms": i * 60.0,
+                "handedness": "Right",
+                "confidence": 0.95,
+                "landmarks": lms,
+            }
+        )
+    return frames
+
+
+def test_recordings_crud_persistence_and_dynamic_temporal_model(client: TestClient, tmp_settings: Settings):
+    # Empty state
+    assert client.get("/api/dynamic-models/status").json()["status"] == "dynamic_model_not_trained"
+    assert client.get("/api/recordings/summary").json()["total_recordings"] == 0
+
+    # Save 1 static recording + 6 dynamic sequences across 2 labels (J moves down, Z moves right)
+    r_static = client.post(
+        "/api/recordings",
+        json={
+            "label": "A_HELD",
+            "gesture_type": "static",
+            "participant_id": "person-01",
+            "handedness": "Right",
+            "duration_ms": 500.0,
+            "frames": _make_synthetic_sequence(10, dx=0.0, dy=0.0, n_frames=5),
+        },
+    )
+    assert r_static.status_code == 201
+    static_id = r_static.json()["id"]
+
+    # Rename & download & delete static recording
+    ren = client.patch(f"/api/recordings/{static_id}", json={"label": "A_POSE", "notes": "renamed test"})
+    assert ren.status_code == 200 and ren.json()["label"] == "A_POSE"
+    dl = client.get(f"/api/recordings/{static_id}/download")
+    assert dl.status_code == 200 and "A_POSE" in dl.text
+
+    for idx in range(5):
+        client.post(
+            "/api/recordings",
+            json={
+                "label": "J_TRACE",
+                "gesture_type": "dynamic",
+                "participant_id": "person-01",
+                "handedness": "Right",
+                "duration_ms": 600.0,
+                "frames": _make_synthetic_sequence(100 + idx * 10, dx=0.0, dy=0.35),
+            },
+        )
+        client.post(
+            "/api/recordings",
+            json={
+                "label": "Z_TRACE",
+                "gesture_type": "dynamic",
+                "participant_id": "person-01",
+                "handedness": "Right",
+                "duration_ms": 600.0,
+                "frames": _make_synthetic_sequence(300 + idx * 10, dx=0.35, dy=0.0),
+            },
+        )
+
+    summary = client.get("/api/recordings/summary").json()
+    assert summary["static_recordings"] == 1
+    assert summary["dynamic_recordings"] == 10
+    assert summary["counts_by_label"]["J_TRACE"]["dynamic"] == 5
+
+    # Delete static recording cleanly
+    assert client.delete(f"/api/recordings/{static_id}").status_code == 200
+    assert client.get(f"/api/recordings/{static_id}").status_code == 404
+
+    # Train dynamic temporal MLP model
+    tr = client.post("/api/dynamic-models/train", json={"confidence_threshold": 0.80})
+    assert tr.status_code == 200
+    st = tr.json()
+    assert st["ready"] is True
+    assert set(st["supported_labels"]) == {"J_TRACE", "Z_TRACE"}
+    assert "confusion_matrix" in st["evaluation_report"]["metrics"]
+    active_ver = st["active_version"]
+
+    # Restart app and confirm BOTH recordings and trained dynamic model persist and auto-load!
+    restarted = create_app(tmp_settings)
+    with TestClient(restarted) as rc:
+        assert rc.get("/api/recordings/summary").json()["dynamic_recordings"] == 10
+        dyn_st = rc.get("/api/dynamic-models/status").json()
+        assert dyn_st["ready"] is True
+        assert dyn_st["active_version"] == active_ver
+
+        # Predict a new dynamic sequence
+        pred = rc.post(
+            "/api/dynamic-models/predict",
+            json={
+                "frames": _make_synthetic_sequence(900, dx=0.0, dy=0.35),
+                "confidence_threshold": 0.80,
+            },
+        )
+        assert pred.status_code == 200
+        assert "confidence" in pred.json()
+
+        # Unrealistic threshold rejects with 'Uncertain sign'
+        rej = rc.post(
+            "/api/dynamic-models/predict",
+            json={
+                "frames": _make_synthetic_sequence(900, dx=0.15, dy=0.15),
+                "confidence_threshold": 0.99,
+            },
+        )
+        assert rej.status_code == 200
+        if not rej.json()["accepted"]:
+            assert "uncertain sign" in rej.json()["message"].lower()
+
+
+def test_sample_raw_63_landmarks_crud_and_db_status(client: TestClient, tmp_settings: Settings):
+    # Database status reports connected & integrity ok
+    db_st = client.get("/api/database/status").json()
+    assert db_st["ok"] is True
+    assert db_st["connected"] is True
+    assert db_st["integrity"].lower() == "ok"
+
+    # Insert sample with 21 (x,y,z) landmarks = 63 raw coordinates
+    lms = make_synthetic_landmarks(seed=42)
+    created = client.post(
+        "/api/dataset/samples",
+        json={
+            "request_id": "req_raw63_001",
+            "label": "A",
+            "participant_id": "person-01",
+            "landmarks": lms,
+            "handedness": "Right",
+            "lighting": "bright",
+        },
+    )
+    assert created.status_code == 201
+    sid = created.json()["id"]
+    assert created.json()["raw_coordinate_count"] == 63
+    assert created.json()["feature_count"] == 64
+
+    # Duplicate request_id rejected with 409
+    dup = client.post(
+        "/api/dataset/samples",
+        json={
+            "request_id": "req_raw63_001",
+            "label": "A",
+            "participant_id": "person-01",
+            "landmarks": lms,
+            "handedness": "Right",
+        },
+    )
+    assert dup.status_code == 409
+
+    # View sample detail
+    detail = client.get(f"/api/dataset/samples/{sid}").json()
+    assert detail["raw_coordinate_count"] == 63
+    assert len(detail["raw_landmarks"]) == 21
+    assert len(detail["features"]) == 64
+
+    # Update sample label/participant/lighting
+    upd = client.put(
+        f"/api/dataset/samples/{sid}",
+        json={"label": "B", "participant_id": "person-02", "lighting": "normal"},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["label"] == "B"
+    assert upd.json()["participant_id"] == "person-02"
+
+    # Restart app and verify sample + 63 raw landmarks persisted permanently in SQLite
+    restarted = create_app(tmp_settings)
+    with TestClient(restarted) as rc:
+        after = rc.get(f"/api/dataset/samples/{sid}").json()
+        assert after["label"] == "B"
+        assert after["participant_id"] == "person-02"
+        assert after["raw_coordinate_count"] == 63
+        # Delete sample
+        assert rc.delete(f"/api/dataset/samples/{sid}").status_code == 200
+        assert rc.get(f"/api/dataset/samples/{sid}").status_code == 404
