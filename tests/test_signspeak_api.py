@@ -170,7 +170,7 @@ def test_versioned_training_non_overwrite_activation_and_load_failure(client: Te
     dl = client.get(f"/api/models/export?version_tag={ver_tag}")
     assert dl.status_code == 200 and len(dl.content) > 100
 
-    # Prediction returns Sign not recognized below threshold
+    # Prediction returns Unrecognized sign. below threshold
     pred_low = client.post(
         "/api/predict",
         json={
@@ -182,7 +182,7 @@ def test_versioned_training_non_overwrite_activation_and_load_failure(client: Te
     )
     assert pred_low.status_code == 200
     assert pred_low.json()["accepted"] is False
-    assert "sign not recognized" in pred_low.json()["message"].lower()
+    assert "unrecognized sign" in pred_low.json()["message"].lower()
 
     # Simulate corrupt/missing active model artifact -> startup MUST report model_load_failed, never simulate
     active_tag = client.get("/api/models/status").json()["active_version"]
@@ -226,7 +226,7 @@ def test_margin_rejection_for_ambiguous_probabilities(tmp_settings: Settings):
     res = mm.predict(np.zeros(FEATURE_COUNT), confidence_threshold=0.50, margin_threshold=0.10)
     assert res["accepted"] is False
     assert res["state"] == "uncertain_low_margin"
-    assert "sign not recognized" in res["message"].lower()
+    assert "unrecognized sign" in res["message"].lower()
 
 
 def test_practice_progress_db_persistence_and_confusion_tracking(client: TestClient):
@@ -461,3 +461,178 @@ def test_sample_raw_63_landmarks_crud_and_db_status(client: TestClient, tmp_sett
         # Delete sample
         assert rc.delete(f"/api/dataset/samples/{sid}").status_code == 200
         assert rc.get(f"/api/dataset/samples/{sid}").status_code == 404
+
+
+def test_import_rejects_unnormalized_audit_and_cleanup(client: TestClient):
+    import json
+    from backend.preprocessing import FEATURE_NAMES
+
+    # Seed one valid sample via API
+    _seed_static_asl(client, letters=("A", "B"), participants=("person-01", "person-02"), per_pair=3)
+
+    # Attempt CSV import with unnormalized lm0_x..lm20_z (wrist != 0, mid MCP != 1)
+    bad_vals = [0.05] * 63 + [1.0]
+    header = "label,participant_id,handedness,normalization_version,alphabet_standard," + ",".join(FEATURE_NAMES)
+    row = "C,csv-bad,Unknown,wrist_rel_palm_scale_handedness_v1,ASL_STATIC_V1," + ",".join(str(x) for x in bad_vals)
+    imp = client.post("/api/dataset/import", json={"csv_content": f"{header}\n{row}\n"}).json()
+    assert imp["imported"] == 0
+    assert imp["error_count"] == 1
+    assert "unnormalized" in imp["errors"][0]["error"].lower()
+
+    # Manually insert one legacy corrupted row to verify audit + cleanup
+    repo = client.app.state.repo
+    with repo._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO samples (
+                request_id, label, participant_id, handedness, lighting,
+                camera_label, raw_landmarks_json, features_json,
+                normalization_version, alphabet_standard, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy_bad_001", "C", "legacy", "Unknown", "normal", "",
+                "[]", json.dumps(bad_vals),
+                "wrist_rel_palm_scale_handedness_v1", "ASL_STATIC_V1", "2026-01-01T00:00:00+00:00",
+            ),
+        )
+
+    audit1 = client.get("/api/dataset/audit").json()
+    assert audit1["unnormalized_count"] == 1
+    assert audit1["healthy"] is False
+    assert "J" in audit1["missing_motion_letters"] and "Z" in audit1["missing_motion_letters"]
+
+    clean = client.post("/api/dataset/cleanup-unnormalized").json()
+    assert clean["removed_samples"] == 1
+
+    audit2 = client.get("/api/dataset/audit").json()
+    assert audit2["unnormalized_count"] == 0
+    assert audit2["clean_normalized_samples"] == 12
+
+
+def test_multiclass_distinct_signs_no_a_bias(client: TestClient):
+    # Synthetic distinct fixtures to verify classifier pipeline predicts all classes cleanly (NOT real ASL accuracy)
+    letters = ("A", "B", "C", "D", "E")
+    seq = 0
+    for pid in ("p1", "p2", "p3"):
+        for idx, ltr in enumerate(letters):
+            for _ in range(4):
+                seq += 1
+                lms = make_synthetic_landmarks(seed=seq, offset_tip=idx * 2.0)
+                # Shift multiple finger tips distinctly per class (like real curled vs extended fingers)
+                for tip in (4, 8, 12, 16, 20):
+                    lms[tip][0] += idx * 0.25
+                    lms[tip][1] -= idx * 0.12
+                res = client.post(
+                    "/api/dataset/samples",
+                    json={
+                        "request_id": f"req_mc_{seq:04d}",
+                        "label": ltr,
+                        "participant_id": pid,
+                        "landmarks": lms,
+                        "handedness": "Right",
+                    },
+                )
+                assert res.status_code == 201
+
+    tr = client.post("/api/models/train", json={"model_choice": "random_forest", "activate_if_passed": True})
+    assert tr.status_code == 200
+    st = tr.json()["status"]
+    assert st["ready"] is True
+    assert set(st["labels"]) == set(letters)
+    assert "confusion_matrix" in st["metrics"]["random_forest"]
+
+    # Confirm each distinct letter predicts itself (zero A-bias)
+    for idx, ltr in enumerate(letters):
+        lms = make_synthetic_landmarks(seed=9000 + idx, offset_tip=idx * 2.0)
+        for tip in (4, 8, 12, 16, 20):
+            lms[tip][0] += idx * 0.25
+            lms[tip][1] -= idx * 0.12
+        pr = client.post("/api/predict", json={"landmarks": lms, "handedness": "Right", "confidence_threshold": 0.50}).json()
+        assert pr["label"] == ltr, f"Expected {ltr}, got {pr}"
+
+    # No-hand payload returns exact 'No hand detected.' message
+    nh = client.post("/api/predict", json={"landmarks": None, "features": None}).json()
+    assert nh["accepted"] is False
+    assert nh["message"] == "No hand detected."
+
+
+def test_import_model_bundle_validation_and_persistence(client: TestClient, tmp_settings: Settings):
+    import base64
+    import io
+    import json
+    import zipfile
+
+    _seed_static_asl(client, letters=("A", "B"), participants=("p1", "p2", "p3"), per_pair=4)
+    tr = client.post("/api/models/train", json={"model_choice": "random_forest", "activate_if_passed": False})
+    assert tr.status_code == 200
+    created = tr.json()["created_versions"][0]
+    ver_dir = Path(created["storage_path"])
+    model_bytes = (ver_dir / "model.joblib").read_bytes()
+    label_map_txt = (ver_dir / "label_map.json").read_text(encoding="utf-8")
+    preproc_txt = (ver_dir / "preprocessing.json").read_text(encoding="utf-8")
+    eval_txt = (ver_dir / "evaluation_report.json").read_text(encoding="utf-8")
+
+    # 1. Standalone .joblib without label_map.json must be rejected
+    bad1 = client.post(
+        "/api/models/import",
+        json={
+            "model_name": "missing_map",
+            "model_filename": "model.joblib",
+            "model_b64": base64.b64encode(model_bytes).decode(),
+        },
+    )
+    assert bad1.status_code == 422
+
+    # 2. Incompatible preprocessing feature_count must be rejected
+    bad_pp = json.dumps({"normalization_version": "wrist_rel_palm_scale_handedness_v1", "feature_count": 42})
+    bad2 = client.post(
+        "/api/models/import",
+        json={
+            "model_name": "bad_pp",
+            "model_filename": "model.joblib",
+            "model_b64": base64.b64encode(model_bytes).decode(),
+            "label_map_json": label_map_txt,
+            "preprocessing_json": bad_pp,
+        },
+    )
+    assert bad2.status_code == 422
+
+    # 3. Corrupted bytes must be rejected
+    bad3 = client.post(
+        "/api/models/import",
+        json={
+            "model_name": "corrupt",
+            "model_filename": "model.joblib",
+            "model_b64": base64.b64encode(b"not a real joblib pickle").decode(),
+            "label_map_json": label_map_txt,
+        },
+    )
+    assert bad3.status_code in (400, 422)
+
+    # 4. Valid ZIP bundle imports, activates, and persists across server restart!
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("model.joblib", model_bytes)
+        zf.writestr("label_map.json", label_map_txt)
+        zf.writestr("preprocessing.json", preproc_txt)
+        zf.writestr("evaluation_report.json", eval_txt)
+    ok_imp = client.post(
+        "/api/models/import",
+        json={
+            "model_name": "zip_asl",
+            "model_filename": "asl_bundle.zip",
+            "model_b64": base64.b64encode(zbuf.getvalue()).decode(),
+            "activate": True,
+        },
+    )
+    assert ok_imp.status_code == 201
+    imp_tag = ok_imp.json()["imported_version"]["version_tag"]
+    assert ok_imp.json()["status"]["active_version"] == imp_tag
+    assert ok_imp.json()["status"]["ready"] is True
+
+    restarted = create_app(tmp_settings)
+    with TestClient(restarted) as rc:
+        st = rc.get("/api/models/status").json()
+        assert st["active_version"] == imp_tag
+        assert st["ready"] is True

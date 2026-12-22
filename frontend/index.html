@@ -228,7 +228,7 @@
 
                   <div class="prediction-hero">
                     <div class="pred-kicker">Current Recognized Letter</div>
-                    <div id="pred-display" class="pred-letter waiting">Waiting for hand</div>
+                    <div id="pred-display" class="pred-letter waiting">No hand detected.</div>
                     <div id="pred-message" class="pred-msg">Click Start Camera to begin automatic recognition.</div>
                   </div>
 
@@ -288,6 +288,72 @@
               </section>
             </div>
           </div>
+
+          <!-- Collapsible Developer Debug Panel -->
+          <details class="card" id="debug-panel" style="margin-top:0.25rem;">
+            <summary class="card-header" style="cursor:pointer;list-style:none;">
+              <div>
+                <h2 class="card-title">Developer Diagnostics</h2>
+                <div class="card-desc">Live hand, prediction, supported classes, sample counts &amp; loaded model versions.</div>
+              </div>
+              <span class="badge badge-neutral">Expand / Collapse</span>
+            </summary>
+            <div class="card-body" style="font-size:0.8rem;">
+              <div class="telemetry-grid" style="margin-top:0;margin-bottom:0.75rem;">
+                <div class="tel-cell">
+                  <div class="tel-label">Detected Hand</div>
+                  <div class="tel-val" id="dbg-hand">None</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Landmarks / Scale</div>
+                  <div class="tel-val" id="dbg-lm-scale">0/21 · —</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Accepted / Raw Pred</div>
+                  <div class="tel-val" id="dbg-pred">— / —</div>
+                </div>
+                <div class="tel-cell">
+                  <div class="tel-label">Conf / Top-2 Margin</div>
+                  <div class="tel-val" id="dbg-conf-margin">— / —</div>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0.65rem;margin-bottom:0.65rem;">
+                <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;">
+                  <div class="tel-label">Last Imported CSV File</div>
+                  <div id="dbg-csv-filename" style="font-family:monospace;font-size:0.76rem;margin-top:2px;">None recorded (imported before tracking)</div>
+                  <div class="tel-label" style="margin-top:0.45rem;">CSV Rows (Total / Valid / Rejected / Dup)</div>
+                  <div id="dbg-csv-counts" style="font-size:0.78rem;margin-top:2px;">—</div>
+                </div>
+                <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;">
+                  <div class="tel-label">Top 3 Predicted Classes</div>
+                  <div id="dbg-top-three" style="font-family:monospace;font-size:0.76rem;margin-top:2px;">—</div>
+                  <div class="tel-label" style="margin-top:0.45rem;">Live vs Training Preprocessing Match</div>
+                  <div id="dbg-preproc-match" style="font-size:0.78rem;margin-top:2px;">—</div>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0.65rem;margin-bottom:0.65rem;">
+                <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;">
+                  <div class="tel-label">Static Model Version</div>
+                  <div id="dbg-static-model" style="font-family:monospace;font-size:0.76rem;margin-top:2px;">—</div>
+                  <div class="tel-label" style="margin-top:0.45rem;">Classes Used in Training / Supported</div>
+                  <div id="dbg-supported-classes" style="font-size:0.78rem;margin-top:2px;">—</div>
+                </div>
+                <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;">
+                  <div class="tel-label">Dynamic Motion Model (J, Z)</div>
+                  <div id="dbg-dynamic-model" style="font-family:monospace;font-size:0.76rem;margin-top:2px;">Not trained</div>
+                  <div class="tel-label" style="margin-top:0.45rem;">Motion Buffer / Last Motion</div>
+                  <div id="dbg-motion-state" style="font-size:0.78rem;margin-top:2px;">0 frames · idle</div>
+                </div>
+              </div>
+              <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;margin-bottom:0.5rem;">
+                <div class="tel-label">Sample Count per Class (A–Z in SQLite)</div>
+                <div id="dbg-class-counts" style="font-family:monospace;font-size:0.74rem;line-height:1.6;margin-top:2px;">Loading…</div>
+                <div class="tel-label" style="margin-top:0.45rem;">Missing Classes (Static / Motion)</div>
+                <div id="dbg-missing-classes" style="font-size:0.76rem;margin-top:2px;">—</div>
+              </div>
+              <div id="dbg-audit-issues"></div>
+            </div>
+          </details>
 
           <!-- Active Practice Mode Panel (hidden until user clicks "Practice Sign") -->
           <section id="practice-panel" class="card practice-panel hidden" aria-label="Practice Mode" style="margin-top:0.25rem;">
@@ -548,6 +614,14 @@
 
                   <div id="ds-warnings"></div>
 
+                  <div id="ds-audit-box" class="alert alert-info" style="font-size:0.78rem;margin-top:0.5rem;margin-bottom:0.65rem;">
+                    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.45rem;">
+                      <strong id="ds-audit-title">Dataset Integrity Audit: checking…</strong>
+                      <button type="button" id="btn-cleanup-unnormalized" class="btn btn-danger btn-sm hidden">Remove Unnormalized Samples</button>
+                    </div>
+                    <div id="ds-audit-detail" style="margin-top:0.35rem;"></div>
+                  </div>
+
                   <h3 style="font-size:0.84rem;margin:0.7rem 0 0.35rem;">Participant Counts</h3>
                   <div class="table-wrap">
                     <table>
@@ -677,6 +751,44 @@
               </div>
 
               <div id="train-feedback" class="alert alert-info hidden" style="margin-top:0.85rem;" role="status"></div>
+            </div>
+          </section>
+
+          <section class="card" aria-label="Import Trained Model">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Import Model</h2>
+                <div class="card-desc">Upload a trained <code>.zip</code> bundle (<code>model.joblib</code> + <code>label_map.json</code>) or standalone <code>.joblib</code> + <code>label_map.json</code>. Validated before saving or activating.</div>
+              </div>
+              <span class="badge badge-neutral">64-float compatible</span>
+            </div>
+            <div class="card-body">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="imp-model-name">Model Name</label>
+                  <input type="text" id="imp-model-name" placeholder="e.g. asl_rf_github" maxlength="48">
+                </div>
+                <div class="field">
+                  <label for="imp-model-file">Model File (<code>.joblib</code>, <code>.pkl</code>, or <code>.zip</code>)</label>
+                  <input type="file" id="imp-model-file" accept=".joblib,.pkl,.zip">
+                </div>
+                <div class="field">
+                  <label for="imp-label-map-file">Label Map (<code>label_map.json</code>, required for <code>.joblib</code>)</label>
+                  <input type="file" id="imp-label-map-file" accept=".json,application/json">
+                </div>
+                <div class="field">
+                  <label for="imp-preproc-file">Preprocessing Config (optional <code>.json</code>)</label>
+                  <input type="file" id="imp-preproc-file" accept=".json,application/json">
+                </div>
+              </div>
+              <label class="toggle-row" style="margin-bottom:0.75rem;">
+                <input type="checkbox" id="chk-imp-activate">
+                Activate immediately after passing validation &amp; smoke-test prediction
+              </label>
+              <div class="btn-group">
+                <button type="button" id="btn-import-model" class="btn btn-primary">Validate &amp; Import Model</button>
+              </div>
+              <div id="imp-model-feedback" class="alert alert-info hidden" style="margin-top:0.75rem;" role="status"></div>
             </div>
           </section>
 

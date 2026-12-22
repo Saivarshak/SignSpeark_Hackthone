@@ -58,9 +58,19 @@ let userSettings = {
 };
 
 let datasetSummary = null;
+let datasetAudit = null;
 let modelStatus = null;
+let dynamicModelStatus = null;
 let practiceProgress = { profile_id: "default", practiced_count: 0, mastered_count: 0, total_attempts: 0, letters: {}, recent: [] };
 let activePage = "translator";
+
+// Rolling live motion buffer for dynamic J & Z recognition
+let motionBuffer = [];
+let lastMotionSampleAt = 0;
+let motionPredictInFlight = false;
+let lastMotionPredictAt = 0;
+let lastMotionEmitAt = 0;
+let lastMotionLabel = null;
 
 let stream = null;
 let cameraRunning = false;
@@ -417,9 +427,9 @@ function setTranslatorIdleState(mode) {
   $("top-two-box").classList.add("hidden");
 
   if (mode === "waiting_hand") {
-    badge.textContent = "Waiting for hand";
+    badge.textContent = "No hand detected.";
     badge.className = "badge badge-info";
-    display.textContent = "Waiting for hand";
+    display.textContent = "No hand detected.";
     display.className = "pred-letter waiting";
     msg.textContent = "Show one hand clearly inside the frame.";
   } else if (mode === "no_model") {
@@ -431,7 +441,7 @@ function setTranslatorIdleState(mode) {
   } else {
     badge.textContent = "Waiting for camera";
     badge.className = "badge badge-neutral";
-    display.textContent = "Waiting for hand";
+    display.textContent = "No hand detected.";
     display.className = "pred-letter waiting";
     msg.textContent = "Click Start Camera to begin automatic recognition.";
   }
@@ -582,12 +592,13 @@ function frameLoop() {
         0
       );
     } else if (!lastDetection.detected) {
+      motionBuffer = [];
       const stab = recognizer.update({ accepted: false, label: null, hasHand: false });
       updatePredictionUI(
         {
           state: modelStatus && modelStatus.ready ? "no_hand" : "setup_needed",
           message: modelStatus && modelStatus.ready
-            ? "Show one hand clearly inside the frame."
+            ? "No hand detected."
             : "Train and activate a model in Model Training to enable live recognition.",
           confidence: null,
           margin: null,
@@ -595,20 +606,66 @@ function frameLoop() {
         },
         stab
       );
+      if ($("dbg-hand")) $("dbg-hand").textContent = "None";
+      if ($("dbg-lm-scale")) $("dbg-lm-scale").textContent = "0/21 · —";
+      if ($("dbg-motion-state")) $("dbg-motion-state").textContent = `0 frames · idle`;
       if (practiceTargetLetter && !practiceCompleted) {
         practiceStableCount = 0;
         const lowLight = lastBrightnessValue !== null && lastBrightnessValue < 55;
         setPracticeFeedback(lowLight ? "Improve the lighting." : "Move your hand into the camera frame.", "warn", null, 0);
       }
-    } else if (modelStatus && modelStatus.ready && !predictInFlight && now - lastPredictAt >= 110) {
-      sendPrediction(lastDetection);
-    } else if (practiceTargetLetter && (!modelStatus || !modelStatus.ready)) {
-      setPracticeFeedback(
-        "No active ASL model is ready yet — open Model Training to train one.",
-        "warn",
-        null,
-        0
+    } else {
+      // Update live rolling motion buffer for dynamic J / Z recognition
+      if (lastDetection.landmarksArray && now - lastMotionSampleAt >= 50) {
+        lastMotionSampleAt = now;
+        motionBuffer.push({
+          frame_number: motionBuffer.length,
+          timestamp_ms: Math.round(now),
+          handedness: lastDetection.handedness,
+          confidence: lastDetection.detectionConfidence,
+          landmarks: lastDetection.landmarksArray,
+        });
+        if (motionBuffer.length > 24) motionBuffer.shift();
+      }
+      if ($("dbg-hand")) $("dbg-hand").textContent = lastDetection.handedness || "Unknown";
+      if ($("dbg-lm-scale")) {
+        const w = lastDetection.landmarksArray && lastDetection.landmarksArray[0];
+        const m = lastDetection.landmarksArray && lastDetection.landmarksArray[9];
+        const sc = w && m ? Math.hypot(m[0] - w[0], m[1] - w[1], m[2] - w[2]).toFixed(4) : "—";
+        $("dbg-lm-scale").textContent = `${lastDetection.landmarkCount}/21 · ${sc}`;
+      }
+
+      // Compute rolling trajectory displacement to detect active J / Z motion
+      let trajDisp = 0;
+      if (motionBuffer.length >= 10) {
+        const firstW = motionBuffer[0].landmarks[0];
+        const lastW = motionBuffer[motionBuffer.length - 1].landmarks[0];
+        trajDisp = Math.hypot(lastW[0] - firstW[0], lastW[1] - firstW[1], lastW[2] - firstW[2]);
+      }
+      const motionActive = Boolean(
+        dynamicModelStatus &&
+        dynamicModelStatus.ready &&
+        motionBuffer.length >= 10 &&
+        (trajDisp >= 0.08 || Number(lastDetection.motionSpeed || 0) >= 0.25)
       );
+      if ($("dbg-motion-state")) {
+        $("dbg-motion-state").textContent =
+          `${motionBuffer.length} frames · disp=${trajDisp.toFixed(2)}` +
+          (lastMotionLabel ? ` · last=${lastMotionLabel}` : "");
+      }
+
+      if (motionActive && !motionPredictInFlight && now - lastMotionPredictAt >= 400) {
+        sendDynamicPrediction([...motionBuffer]);
+      } else if (modelStatus && modelStatus.ready && !predictInFlight && now - lastPredictAt >= 110) {
+        sendPrediction(lastDetection);
+      } else if (practiceTargetLetter && (!modelStatus || !modelStatus.ready)) {
+        setPracticeFeedback(
+          "No active ASL model is ready yet — open Model Training to train one.",
+          "warn",
+          null,
+          0
+        );
+      }
     }
   }
 
@@ -617,6 +674,49 @@ function frameLoop() {
   }
 
   rafId = requestAnimationFrame(frameLoop);
+}
+
+async function sendDynamicPrediction(frames) {
+  motionPredictInFlight = true;
+  lastMotionPredictAt = performance.now();
+  try {
+    const res = await api("/api/dynamic-models/predict", {
+      method: "POST",
+      body: JSON.stringify({
+        frames,
+        confidence_threshold: Number(userSettings.confidence_threshold ?? 0.8),
+      }),
+    });
+    if (!res.ok) return;
+    const p = res.data;
+    if (p.accepted && p.label) {
+      const now = performance.now();
+      lastMotionLabel = p.label;
+      $("rec-state-badge").textContent = "Motion recognized";
+      $("rec-state-badge").className = "badge badge-success";
+      $("pred-display").textContent = p.label;
+      $("pred-display").className = "pred-letter";
+      $("pred-message").textContent = `Recognized motion sign '${p.label}' (${(p.confidence * 100).toFixed(1)}%).`;
+      $("pred-conf-val").textContent = `${(p.confidence * 100).toFixed(1)}%`;
+      $("pred-conf-bar").style.width = `${Math.round(p.confidence * 100)}%`;
+      if ($("dbg-pred")) $("dbg-pred").textContent = `${p.label} (motion) / ${p.raw_label || p.label}`;
+      if ($("dbg-conf-margin")) $("dbg-conf-margin").textContent = `${(p.confidence * 100).toFixed(1)}% / motion`;
+      if (userSettings.auto_insert && !practiceTargetLetter && now - lastMotionEmitAt >= 1500) {
+        appendText(p.label);
+        lastMotionEmitAt = now;
+        motionBuffer = [];
+      }
+      if (practiceTargetLetter === p.label && !practiceCompleted) {
+        practiceCompleted = true;
+        $("practice-status-badge").textContent = "Completed";
+        $("practice-status-badge").className = "badge badge-success";
+        setPracticeFeedback("Sign recognized successfully!", "ok", p.confidence, recognizer.requiredFrames);
+        savePracticeAttempt(p.label, true, p.label, p.confidence);
+      }
+    }
+  } finally {
+    motionPredictInFlight = false;
+  }
 }
 
 async function sendPrediction(det) {
@@ -668,9 +768,9 @@ function updatePredictionUI(p, stab) {
     display.className = "pred-letter waiting";
     lastAcceptedLabel = null;
   } else if (status === "no_hand") {
-    badge.textContent = "Waiting for hand";
+    badge.textContent = "No hand detected.";
     badge.className = "badge badge-info";
-    display.textContent = "Waiting for hand";
+    display.textContent = "No hand detected.";
     display.className = "pred-letter waiting";
     lastAcceptedLabel = null;
   } else if (status === "recognized" && stab.displayedLabel) {
@@ -686,9 +786,9 @@ function updatePredictionUI(p, stab) {
     display.className = "pred-letter detecting";
     lastAcceptedLabel = null;
   } else {
-    badge.textContent = "Uncertain sign";
+    badge.textContent = "Unrecognized sign.";
     badge.className = "badge badge-warn";
-    display.textContent = "Uncertain sign";
+    display.textContent = "Unrecognized sign.";
     display.className = "pred-letter uncertain";
     lastAcceptedLabel = null;
   }
@@ -702,9 +802,28 @@ function updatePredictionUI(p, stab) {
           : `Recognized '${stab.displayedLabel}'.`)
       : status === "detecting"
       ? `Hold your sign steady (${stab.count}/${stab.required})…`
-      : (p.message || "Adjust hand pose or lighting for a clearer reading.");
+      : (p.message || "Unrecognized sign. Adjust hand pose or lighting.");
 
   const conf = p.confidence !== null && p.confidence !== undefined ? Number(p.confidence) : null;
+  const margin = p.margin !== null && p.margin !== undefined ? Number(p.margin) : null;
+  if ($("dbg-pred")) {
+    $("dbg-pred").textContent = `${stab.displayedLabel || "—"} / ${p.raw_label || "—"}`;
+  }
+  if ($("dbg-conf-margin")) {
+    $("dbg-conf-margin").textContent =
+      `${conf !== null ? `${(conf * 100).toFixed(1)}%` : "—"} / ${margin !== null ? `${(margin * 100).toFixed(1)}%` : "—"}`;
+  }
+  if ($("dbg-top-three")) {
+    const t3 = p.top_three || [];
+    $("dbg-top-three").textContent = t3.length > 0
+      ? t3.map((x, idx) => `#${idx + 1} ${x.label} (${(x.probability * 100).toFixed(1)}%)`).join(" · ")
+      : "—";
+  }
+  if ($("dbg-preproc-match") && p.training_normalization_version) {
+    $("dbg-preproc-match").textContent = p.preprocessing_match
+      ? `YES (${p.live_normalization_version})`
+      : `MISMATCH (live=${p.live_normalization_version} vs train=${p.training_normalization_version})`;
+  }
   $("pred-conf-val").textContent = conf !== null ? `${(conf * 100).toFixed(1)}%` : "—";
   $("pred-conf-bar").style.width = conf !== null ? `${Math.round(conf * 100)}%` : "0%";
 
@@ -1404,6 +1523,12 @@ async function loadDynamicModelStatus() {
   const res = await api("/api/dynamic-models/status");
   if (!res.ok) return;
   const st = res.data;
+  dynamicModelStatus = st;
+  if ($("dbg-dynamic-model")) {
+    $("dbg-dynamic-model").textContent = st.ready
+      ? `${st.active_version} (${(st.supported_labels || []).join(", ")})`
+      : `Not trained (${st.dynamic_recordings || 0} dynamic seq saved)`;
+  }
   const badge = $("dyn-model-state");
   badge.textContent = st.status;
   badge.className = `badge ${st.ready ? "badge-success" : (st.status.includes("fail") ? "badge-danger" : "badge-warn")}`;
@@ -1467,8 +1592,62 @@ async function loadDatabaseStatus() {
   }
 }
 
+async function loadDatasetAudit() {
+  const res = await api("/api/dataset/audit");
+  if (!res.ok) return;
+  datasetAudit = res.data;
+
+  // Populate Developer Diagnostics panel
+  if ($("dbg-class-counts")) {
+    const entries = Object.entries(datasetAudit.sample_counts_by_label || {})
+      .map(([k, v]) => `${k}:${v}`);
+    $("dbg-class-counts").textContent = entries.join("  ");
+  }
+  if ($("dbg-missing-classes")) {
+    const ms = (datasetAudit.missing_static_letters || []).join(", ") || "None";
+    const mm = (datasetAudit.missing_motion_letters || []).join(", ") || "None";
+    $("dbg-missing-classes").textContent = `Static: ${ms} · Motion (J/Z): ${mm}`;
+  }
+  if ($("dbg-csv-filename") && $("dbg-csv-counts")) {
+    const ci = datasetAudit.last_csv_import;
+    if (ci) {
+      $("dbg-csv-filename").textContent = `${ci.filename} (${ci.format_detected})`;
+      $("dbg-csv-counts").textContent =
+        `Total: ${ci.total_rows} · Valid: ${ci.valid_rows} · Rejected: ${ci.rejected_rows} · Dup skipped: ${ci.skipped_duplicates} · Imported: ${ci.imported}`;
+    } else {
+      $("dbg-csv-filename").textContent = "None tracked (re-import CSV to record filename & row counts)";
+      $("dbg-csv-counts").textContent = `DB total: ${datasetAudit.total_static_samples} (${datasetAudit.clean_normalized_samples} clean, ${datasetAudit.unnormalized_count} unnormalized)`;
+    }
+  }
+  if ($("dbg-audit-issues")) {
+    $("dbg-audit-issues").innerHTML = (datasetAudit.issues || [])
+      .map((msg) => `<div class="alert alert-warn" style="margin-bottom:0.35rem;padding:0.42rem 0.6rem;font-size:0.75rem;">${esc(msg)}</div>`)
+      .join("");
+  }
+
+  // Populate Dataset Collection integrity card
+  const box = $("ds-audit-box");
+  const title = $("ds-audit-title");
+  const detail = $("ds-audit-detail");
+  const cleanBtn = $("btn-cleanup-unnormalized");
+  if (box && title && detail && cleanBtn) {
+    box.className = `alert ${datasetAudit.healthy ? "alert-success" : "alert-warn"}`;
+    title.textContent = datasetAudit.healthy
+      ? `Dataset Integrity Audit: OK (${datasetAudit.clean_normalized_samples} clean normalized samples)`
+      : `Dataset Integrity Audit: Issues found (${datasetAudit.unnormalized_count} unnormalized, ${datasetAudit.duplicate_count} duplicates)`;
+    const sepTxt = datasetAudit.separability_ratio !== null
+      ? ` · Separability ratio: ${datasetAudit.separability_ratio} (inter=${datasetAudit.inter_class_median_dist}, intra=${datasetAudit.intra_class_mean_std})`
+      : "";
+    detail.innerHTML =
+      `<div>Clean: <strong>${datasetAudit.clean_normalized_samples}</strong> / ${datasetAudit.total_static_samples}${sepTxt}</div>` +
+      (datasetAudit.issues || []).map((i) => `<div style="margin-top:0.2rem;">• ${esc(i)}</div>`).join("");
+    cleanBtn.classList.toggle("hidden", !(datasetAudit.unnormalized_count > 0 || datasetAudit.invalid_count > 0));
+  }
+}
+
 async function loadDatasetSummary() {
   loadDatabaseStatus();
+  loadDatasetAudit();
   const res = await api("/api/dataset/summary");
   if (!res.ok) return;
   datasetSummary = res.data;
@@ -1768,6 +1947,25 @@ async function loadModelStatus() {
   const staleBanner = $("train-stale-banner");
   tBadge.textContent = modelStatus.status;
 
+  if ($("dbg-static-model")) {
+    $("dbg-static-model").textContent = modelStatus.ready
+      ? `${modelStatus.active_version} (${modelStatus.active_model_type})`
+      : modelStatus.status;
+  }
+  if ($("dbg-supported-classes")) {
+    const lbls = modelStatus.labels || [];
+    $("dbg-supported-classes").textContent = lbls.length > 0
+      ? `${lbls.length} classes: ${lbls.join(", ")}`
+      : "None";
+  }
+  if ($("dbg-preproc-match")) {
+    $("dbg-preproc-match").textContent = modelStatus.ready
+      ? (modelStatus.preprocessing_match
+          ? `YES (${modelStatus.live_normalization_version})`
+          : `MISMATCH (live=${modelStatus.live_normalization_version} vs train=${modelStatus.normalization_version})`)
+      : "—";
+  }
+
   if (modelStatus.ready && modelStatus.status === "model_trained") {
     // Keep Live Translator clean — no stale/dataset-version warnings on the main page!
     hBadge.textContent = "Model: ready";
@@ -1814,6 +2012,77 @@ async function loadModelStatus() {
   renderVersionsTable(modelStatus.versions || []);
   renderMetricsBlock(modelStatus);
   renderRecommendedSigns();
+}
+
+async function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function importModelBundle() {
+  const fb = $("imp-model-feedback");
+  const btn = $("btn-import-model");
+  const modelFile = $("imp-model-file").files && $("imp-model-file").files[0];
+  const lmFile = $("imp-label-map-file").files && $("imp-label-map-file").files[0];
+  const ppFile = $("imp-preproc-file").files && $("imp-preproc-file").files[0];
+
+  if (!modelFile) {
+    fb.className = "alert alert-danger";
+    fb.textContent = "Please choose a .joblib, .pkl, or .zip model bundle file first.";
+    fb.classList.remove("hidden");
+    return;
+  }
+
+  btn.disabled = true;
+  fb.className = "alert alert-info";
+  fb.textContent = `Validating and importing '${modelFile.name}'…`;
+  fb.classList.remove("hidden");
+
+  try {
+    const modelB64 = await arrayBufferToBase64(await modelFile.arrayBuffer());
+    const lmText = lmFile ? await lmFile.text() : null;
+    const ppText = ppFile ? await ppFile.text() : null;
+    const modelName = ($("imp-model-name").value || modelFile.name.replace(/\.(joblib|pkl|zip)$/i, "") || "imported_model").trim();
+
+    const res = await api("/api/models/import", {
+      method: "POST",
+      body: JSON.stringify({
+        model_name: modelName,
+        model_filename: modelFile.name,
+        model_b64: modelB64,
+        label_map_json: lmText,
+        preprocessing_json: ppText,
+        activate: Boolean($("chk-imp-activate").checked),
+      }),
+    });
+    if (!res.ok) {
+      fb.className = "alert alert-danger";
+      fb.textContent = `Import failed: ${res.data.detail || "Incompatible or incomplete model file."}`;
+      return;
+    }
+    const v = res.data.imported_version;
+    const classes = (v.supported_letters || []).join(", ");
+    fb.className = "alert alert-success";
+    fb.textContent =
+      `Imported '${v.version_tag}' (${v.model_type}, ${(v.supported_letters || []).length} classes: ${classes}).` +
+      (res.data.activated ? " Activated and loaded for live prediction." : " Saved to registry — click Activate when ready.");
+    toast(`Imported model ${v.version_tag}`);
+    $("imp-model-file").value = "";
+    $("imp-label-map-file").value = "";
+    $("imp-preproc-file").value = "";
+    await loadModelStatus();
+    await loadDatasetSummary();
+  } catch (err) {
+    fb.className = "alert alert-danger";
+    fb.textContent = `Import error: ${err.message || err}`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function trainModels() {
@@ -1986,14 +2255,34 @@ async function init() {
     if (!file) return;
     try {
       const csvContent = await file.text();
-      const res = await api("/api/dataset/import", { method: "POST", body: JSON.stringify({ csv_content: csvContent }) });
+      const res = await api("/api/dataset/import", {
+        method: "POST",
+        body: JSON.stringify({ csv_content: csvContent, filename: file.name || "uploaded.csv" }),
+      });
       if (!res.ok) { toast(res.data.detail || "CSV import failed."); return; }
       toast(`Imported ${res.data.imported} sample(s) (skipped ${res.data.skipped_duplicates} dup, ${res.data.error_count} err).`);
       loadDatasetSummary(); loadRecentSamples(); loadModelStatus();
     } finally { e.target.value = ""; }
   });
 
+  if ($("btn-import-model")) {
+    $("btn-import-model").addEventListener("click", importModelBundle);
+  }
   $("btn-train-models").addEventListener("click", trainModels);
+  if ($("btn-cleanup-unnormalized")) {
+    $("btn-cleanup-unnormalized").addEventListener("click", async () => {
+      if (!window.confirm("Delete ONLY corrupted/unnormalized sample rows while keeping valid normalized rows?")) return;
+      const res = await api("/api/dataset/cleanup-unnormalized", { method: "POST" });
+      if (!res.ok) {
+        toast(res.data.detail || "Cleanup failed.");
+        return;
+      }
+      toast(`Removed ${res.data.removed_samples} unnormalized sample(s).`);
+      await loadDatasetSummary();
+      await loadRecentSamples();
+      await loadModelStatus();
+    });
+  }
   $("btn-sample-detail-close").addEventListener("click", () => $("sample-detail-panel").classList.add("hidden"));
   $("btn-train-dynamic").addEventListener("click", trainDynamicModel);
 

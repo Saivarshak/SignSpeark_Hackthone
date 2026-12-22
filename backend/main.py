@@ -27,6 +27,7 @@ from backend.schemas import (
     DynamicPredictRequest,
     DynamicTrainRequest,
     ImportCsvRequest,
+    ImportModelRequest,
     PracticeAttemptRequest,
     PredictRequest,
     RecordingCreateRequest,
@@ -205,6 +206,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             trained_labels=trained_labels,
         )
 
+    @app.get("/api/dataset/audit", tags=["Dataset"])
+    def dataset_audit():
+        return repo.audit_dataset()
+
+    @app.post("/api/dataset/cleanup-unnormalized", tags=["Dataset"])
+    def cleanup_unnormalized_samples():
+        res = repo.remove_unnormalized_samples()
+        return {**res, "model_invalidated": models.get_status()["stale"]}
+
     @app.get("/api/dataset/samples", tags=["Dataset"])
     def list_samples(
         label: str | None = Query(default=None),
@@ -299,7 +309,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/dataset/import", tags=["Dataset"])
     def import_dataset_csv(payload: ImportCsvRequest):
         try:
-            return {**repo.import_csv(payload.csv_content, allowed_labels=set(SUPPORTED_LETTERS)), "model_invalidated": models.get_status()["stale"]}
+            return {
+                **repo.import_csv(
+                    payload.csv_content,
+                    allowed_labels=set(SUPPORTED_LETTERS),
+                    filename=payload.filename,
+                ),
+                "model_invalidated": models.get_status()["stale"],
+            }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -347,6 +364,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return FileResponse(path, media_type="application/octet-stream", filename=f"{path.parent.name}.joblib")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/models/import", status_code=201, tags=["Models"])
+    def import_model(payload: ImportModelRequest):
+        import base64
+        try:
+            raw_bytes = base64.b64decode(payload.model_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 model payload: {exc}") from exc
+        try:
+            return models.import_model_bundle(
+                model_name=payload.model_name,
+                model_filename=payload.model_filename,
+                model_bytes=raw_bytes,
+                label_map_json=payload.label_map_json,
+                preprocessing_json=payload.preprocessing_json,
+                evaluation_report_json=payload.evaluation_report_json,
+                activate=payload.activate,
+            )
+        except ModelTrainingError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Model import failed: {exc}") from exc
 
     @app.post("/api/predict", tags=["Prediction"])
     def predict(payload: PredictRequest):

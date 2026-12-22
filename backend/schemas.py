@@ -105,6 +105,7 @@ class SampleUpdateRequest(BaseModel):
 
 class ImportCsvRequest(BaseModel):
     csv_content: str = Field(..., min_length=10)
+    filename: str = Field(default="uploaded.csv", max_length=160)
 
 
 class TrainModelsRequest(BaseModel):
@@ -222,3 +223,15 @@ class DynamicTrainRequest(BaseModel):
 class DynamicPredictRequest(BaseModel):
     frames: list[RecordedFrame] = Field(..., min_length=2)
     confidence_threshold: float = Field(default=0.80, ge=0.30, le=0.99)
+
+
+class ImportModelRequest(BaseModel):
+    """Import a trained model (.joblib) + label_map.json, OR a complete .zip model bundle."""
+
+    model_name: str = Field(default="imported_model", min_length=1, max_length=64)
+    model_filename: str = Field(..., min_length=1, max_length=160)
+    model_b64: str = Field(..., min_length=8, description="Base64-encoded .joblib or .zip bundle bytes.")
+    label_map_json: str | None = Field(default=None, description="Required when importing a standalone .joblib file.")
+    preprocessing_json: str | None = Field(default=None)
+    evaluation_report_json: str | None = Field(default=None)
+    activate: bool = Field(default=False)

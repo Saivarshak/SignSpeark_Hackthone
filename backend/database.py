@@ -1127,7 +1127,7 @@ class DatasetRepository:
             )
         return buf.getvalue()
 
-    def import_csv(self, csv_text: str, *, allowed_labels: set[str]) -> dict[str, Any]:
+    def import_csv(self, csv_text: str, *, allowed_labels: set[str], filename: str = "uploaded.csv") -> dict[str, Any]:
         if not csv_text or not csv_text.strip():
             raise ValueError("CSV content is empty.")
         reader = csv.DictReader(io.StringIO(csv_text))
@@ -1146,13 +1146,29 @@ class DatasetRepository:
             raise ValueError("CSV is missing required 'label' column.")
 
         from backend.preprocessing import preprocess_landmarks as _preproc
+        import numpy as _np
 
         imported = 0
         skipped_duplicates = 0
+        total_rows = 0
+        imported_counts: Counter[str] = Counter()
+        format_detected = "raw_x0_z20" if has_raw_xyz else "normalized_lm0_lm20"
+        clean_filename = (filename or "uploaded.csv").replace("\\", "/").split("/")[-1][:160]
         errors: list[dict[str, Any]] = []
 
         with self._lock, self._connect() as conn:
+            # Build duplicate signature set from existing normalized feature vectors
+            existing_sigs: set[str] = set()
+            for r_sig in conn.execute("SELECT label, features_json FROM samples").fetchall():
+                try:
+                    arr_sig = [round(float(v), 5) for v in json.loads(r_sig["features_json"])]
+                    sig_h = hashlib.sha256(f"{r_sig['label']}|{arr_sig}".encode("utf-8")).hexdigest()[:24]
+                    existing_sigs.add(sig_h)
+                except Exception:
+                    continue
+
             for row_num, row in enumerate(reader, start=2):
+                total_rows += 1
                 label = (row.get("label") or "").strip().upper()
                 participant_id = (row.get("participant_id") or "csv-import-01").strip()
                 norm_ver = (row.get("normalization_version") or NORMALIZATION_VERSION).strip()
@@ -1180,13 +1196,38 @@ class DatasetRepository:
                             errors.append({"row": row_num, "error": f"Incompatible normalization_version '{norm_ver}'."})
                             continue
                         vec = validate_feature_vector([float(row[c]) for c in FEATURE_NAMES])
+                        # Enforce true wrist-relative & palm-scale normalization on imported vectors
+                        wrist_norm = float(_np.linalg.norm(vec[0:3]))
+                        mid_mcp_norm = float(_np.linalg.norm(vec[27:30]))
+                        if wrist_norm > 1e-3 or abs(mid_mcp_norm - 1.0) > 1e-2:
+                            errors.append({
+                                "row": row_num,
+                                "error": (
+                                    f"Unnormalized landmark vector rejected (wrist norm={wrist_norm:.4f}, "
+                                    f"middle-MCP scale={mid_mcp_norm:.4f}; expected 0.0 and 1.0). "
+                                    "Import raw x0..z20 columns so SignSpeak normalizes them automatically."
+                                ),
+                            })
+                            continue
+                        canon_hand = "Right" if vec[63] > 0.5 else ("Left" if vec[63] < -0.5 else "Unknown")
+                        if handedness in ("Left", "Right") and canon_hand != handedness:
+                            errors.append({
+                                "row": row_num,
+                                "error": f"Handedness mismatch ('{handedness}' vs handedness_code={vec[63]}).",
+                            })
+                            continue
+                        handedness = canon_hand
                 except Exception as exc:
                     errors.append({"row": row_num, "error": f"Invalid feature values: {exc}"})
                     continue
 
+                arr_sig = [round(float(v), 5) for v in vec.tolist()]
+                feat_sig = hashlib.sha256(f"{label}|{arr_sig}".encode("utf-8")).hexdigest()[:24]
+                if feat_sig in existing_sigs:
+                    skipped_duplicates += 1
+                    continue
                 if not req_id:
-                    h = hashlib.sha256(f"{label}|{participant_id}|{handedness}|{vec.tolist()}".encode("utf-8")).hexdigest()[:24]
-                    req_id = f"imp_{h}"
+                    req_id = f"imp_{feat_sig}"
 
                 try:
                     conn.execute(
@@ -1207,6 +1248,8 @@ class DatasetRepository:
                             (row.get("created_at") or "").strip() or utc_now_iso(),
                         ),
                     )
+                    existing_sigs.add(feat_sig)
+                    imported_counts[label] += 1
                     imported += 1
                 except sqlite3.IntegrityError:
                     skipped_duplicates += 1
@@ -1214,11 +1257,256 @@ class DatasetRepository:
             new_version = self._bump_version(conn) if imported > 0 else int(
                 (conn.execute("SELECT value FROM dataset_meta WHERE key = 'dataset_version'").fetchone() or [0])[0]
             )
+            missing_after = [l for l in "ABCDEFGHIKLMNOPQRSTUVWXY" if imported_counts.get(l, 0) == 0]
+            import_report = {
+                "filename": clean_filename,
+                "format_detected": format_detected,
+                "total_rows": total_rows,
+                "valid_rows": imported + skipped_duplicates,
+                "imported": imported,
+                "skipped_duplicates": skipped_duplicates,
+                "rejected_rows": len(errors),
+                "imported_counts_by_label": dict(sorted(imported_counts.items())),
+                "missing_static_labels": missing_after,
+                "imported_at": utc_now_iso(),
+            }
+            conn.execute(
+                "INSERT INTO dataset_meta (key, value) VALUES ('last_csv_import', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(import_report),),
+            )
 
         return {
-            "imported": imported,
-            "skipped_duplicates": skipped_duplicates,
+            **import_report,
             "error_count": len(errors),
             "errors": errors[:15],
             "dataset_version": new_version,
         }
+
+    def audit_dataset(self) -> dict[str, Any]:
+        """Forensic health & integrity check of all stored ASL static samples + J/Z recordings."""
+        import numpy as _np
+        from backend.config import ASL_STATIC_LETTERS
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, label, participant_id, handedness, lighting,
+                       raw_landmarks_json, features_json, normalization_version
+                FROM samples
+                WHERE alphabet_standard = ?
+                ORDER BY id ASC
+                """,
+                (ALPHABET_STANDARD,),
+            ).fetchall()
+            rec_rows = conn.execute(
+                "SELECT label, gesture_type FROM gesture_recordings"
+            ).fetchall()
+            last_csv_row = conn.execute(
+                "SELECT value FROM dataset_meta WHERE key = 'last_csv_import'"
+            ).fetchone()
+        last_csv_import = None
+        if last_csv_row and last_csv_row[0]:
+            try:
+                last_csv_import = json.loads(last_csv_row[0])
+            except Exception:
+                last_csv_import = None
+
+        counts_by_label: dict[str, int] = {ltr: 0 for ltr in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+        clean_by_label: dict[str, list[_np.ndarray]] = defaultdict(list)
+        unnormalized_ids: list[int] = []
+        handedness_mismatch_ids: list[int] = []
+        invalid_ids: list[int] = []
+        missing_raw_count = 0
+        seen_sigs: set[str] = set()
+        duplicate_count = 0
+        participants: Counter[str] = Counter()
+
+        hand_map = {"Right": 1.0, "Left": -1.0, "Unknown": 0.0}
+        for r in rows:
+            sid = int(r["id"])
+            lbl = str(r["label"]).upper()
+            pid = str(r["participant_id"])
+            hand = str(r["handedness"])
+            participants[pid] += 1
+            if lbl in counts_by_label:
+                counts_by_label[lbl] += 1
+
+            raw_txt = r["raw_landmarks_json"] or "[]"
+            if raw_txt in ("", "[]"):
+                missing_raw_count += 1
+            try:
+                vec = _np.asarray(json.loads(r["features_json"]), dtype=_np.float64)
+                if vec.shape != (FEATURE_COUNT,) or not _np.all(_np.isfinite(vec)):
+                    invalid_ids.append(sid)
+                    continue
+            except Exception:
+                invalid_ids.append(sid)
+                continue
+
+            sig = hashlib.sha256(f"{lbl}|{[round(float(v), 5) for v in vec.tolist()]}".encode("utf-8")).hexdigest()[:24]
+            if sig in seen_sigs:
+                duplicate_count += 1
+            else:
+                seen_sigs.add(sig)
+
+            wrist_norm = float(_np.linalg.norm(vec[0:3]))
+            mid_mcp_norm = float(_np.linalg.norm(vec[27:30]))
+            is_norm_ok = wrist_norm <= 1e-3 and abs(mid_mcp_norm - 1.0) <= 1e-2
+            if not is_norm_ok:
+                unnormalized_ids.append(sid)
+            else:
+                clean_by_label[lbl].append(vec[:63])
+
+            expected_code = hand_map.get(hand, 0.0)
+            if abs(float(vec[63]) - expected_code) > 0.2:
+                handedness_mismatch_ids.append(sid)
+
+        # Count J & Z dynamic movement recordings separately
+        dynamic_counts: Counter[str] = Counter()
+        for rr in rec_rows:
+            if str(rr["gesture_type"]) == "dynamic":
+                lbl = str(rr["label"]).upper()
+                dynamic_counts[lbl] += 1
+                if lbl in ASL_MOTION_LETTERS:
+                    counts_by_label[lbl] = counts_by_label.get(lbl, 0) + 1
+
+        missing_static = [l for l in ASL_STATIC_LETTERS if counts_by_label.get(l, 0) == 0]
+        low_static = [l for l in ASL_STATIC_LETTERS if 0 < counts_by_label.get(l, 0) < 10]
+        missing_motion = [l for l in ASL_MOTION_LETTERS if dynamic_counts.get(l, 0) < 3]
+
+        # Measure true class separability using fast KNN leave-one-out / 3-fold CV vs random chance
+        separability_ratio: float | None = None
+        inter_median: float | None = None
+        intra_mean: float | None = None
+        cv_accuracy: float | None = None
+        cv_chance: float | None = None
+        if len(clean_by_label) >= 2:
+            centroids = {l: _np.mean(_np.vstack(vs), axis=0) for l, vs in clean_by_label.items() if len(vs) >= 1}
+            keys = sorted(centroids.keys())
+            dists = [
+                float(_np.linalg.norm(centroids[a] - centroids[b]))
+                for i, a in enumerate(keys)
+                for b in keys[i + 1 :]
+            ]
+            stds = [
+                float(_np.std(_np.vstack(vs), axis=0).mean())
+                for vs in clean_by_label.values()
+                if len(vs) >= 2
+            ]
+            if dists and stds:
+                inter_median = round(float(_np.median(dists)), 4)
+                intra_mean = round(float(_np.mean(stds)), 4)
+                if intra_mean > 1e-6:
+                    separability_ratio = round(inter_median / intra_mean, 3)
+
+            # Fast 3-fold KNN check (catches high-dimensional random noise templates accurately)
+            min_cls = min(len(vs) for vs in clean_by_label.values())
+            if min_cls >= 3 and sum(len(vs) for vs in clean_by_label.values()) <= 2000:
+                try:
+                    from sklearn.model_selection import cross_val_score as _cvs
+                    from sklearn.neighbors import KNeighborsClassifier as _KNN
+                    from sklearn.pipeline import Pipeline as _Pipe
+                    from sklearn.preprocessing import StandardScaler as _SC
+
+                    X_chk = _np.vstack([v for l in keys for v in clean_by_label[l]])
+                    y_chk = _np.array([l for l in keys for _ in clean_by_label[l]])
+                    folds = min(5, min_cls)
+                    k_n = max(1, min(3, len(X_chk) // folds - 1))
+                    pipe = _Pipe([("s", _SC()), ("k", _KNN(n_neighbors=k_n, weights="distance"))])
+                    cv_accuracy = round(float(_cvs(pipe, X_chk, y_chk, cv=folds).mean()), 4)
+                    cv_chance = round(1.0 / len(keys), 4)
+                except Exception:
+                    cv_accuracy = None
+
+        issues: list[str] = []
+        if unnormalized_ids:
+            issues.append(
+                f"{len(unnormalized_ids)} sample(s) are NOT wrist/palm-scale normalized (mixed coordinate scales hurt training). "
+                "Use 'Remove Unnormalized Samples' or clear & collect fresh webcam samples."
+            )
+        if handedness_mismatch_ids:
+            issues.append(
+                f"{len(handedness_mismatch_ids)} sample(s) have a handedness_code mismatch against their handedness label."
+            )
+        if invalid_ids:
+            issues.append(f"{len(invalid_ids)} sample(s) have invalid/non-finite feature vectors.")
+        if duplicate_count > 0:
+            issues.append(f"{duplicate_count} duplicate feature vector(s) detected.")
+        low_cv_flag = cv_accuracy is not None and cv_chance is not None and cv_accuracy < max(0.25, cv_chance * 3.0)
+        if low_cv_flag:
+            issues.append(
+                f"CRITICAL: Normalized samples are barely distinguishable from random chance "
+                f"(quick KNN CV accuracy {(cv_accuracy * 100):.1f}% vs chance {(cv_chance * 100):.1f}% for "
+                f"{len(clean_by_label)} classes). This typically means the CSV contains synthetic/noisy templates "
+                "instead of genuine hand shapes — clear them and collect real webcam samples."
+            )
+        if missing_static:
+            issues.append(f"Missing static ASL letter(s): {', '.join(missing_static)}.")
+        if missing_motion:
+            issues.append(
+                f"Motion letter(s) needing dynamic movement recordings (≥3 sequences each): {', '.join(missing_motion)}."
+            )
+        if len(participants) == 1 and len(rows) > 0:
+            issues.append(
+                f"Only 1 participant ({next(iter(participants.keys()))}) found. Collect from ≥3 participants for reliable generalization."
+            )
+
+        return {
+            "total_static_samples": len(rows),
+            "clean_normalized_samples": len(rows) - len(unnormalized_ids) - len(invalid_ids),
+            "unnormalized_count": len(unnormalized_ids),
+            "handedness_mismatch_count": len(handedness_mismatch_ids),
+            "invalid_count": len(invalid_ids),
+            "missing_raw_landmarks_count": missing_raw_count,
+            "duplicate_count": duplicate_count,
+            "participant_count": len(participants),
+            "participants": dict(sorted(participants.items())),
+            "sample_counts_by_label": counts_by_label,
+            "dynamic_recording_counts": dict(sorted(dynamic_counts.items())),
+            "missing_static_letters": missing_static,
+            "low_sample_static_letters": low_static,
+            "missing_motion_letters": missing_motion,
+            "inter_class_median_dist": inter_median,
+            "intra_class_mean_std": intra_mean,
+            "separability_ratio": separability_ratio,
+            "quick_cv_accuracy": cv_accuracy,
+            "quick_cv_chance": cv_chance,
+            "last_csv_import": last_csv_import,
+            "healthy": len(unnormalized_ids) == 0 and len(invalid_ids) == 0 and not low_cv_flag,
+            "issues": issues,
+        }
+
+    def remove_unnormalized_samples(self) -> dict[str, Any]:
+        """Delete only corrupted/unnormalized static sample rows, keeping valid normalized rows."""
+        import numpy as _np
+
+        bad_ids: list[int] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, features_json FROM samples WHERE alphabet_standard = ?",
+                (ALPHABET_STANDARD,),
+            ).fetchall()
+            for r in rows:
+                sid = int(r["id"])
+                try:
+                    vec = _np.asarray(json.loads(r["features_json"]), dtype=_np.float64)
+                    if vec.shape != (FEATURE_COUNT,) or not _np.all(_np.isfinite(vec)):
+                        bad_ids.append(sid)
+                        continue
+                    wrist_norm = float(_np.linalg.norm(vec[0:3]))
+                    mid_mcp_norm = float(_np.linalg.norm(vec[27:30]))
+                    if wrist_norm > 1e-3 or abs(mid_mcp_norm - 1.0) > 1e-2:
+                        bad_ids.append(sid)
+                except Exception:
+                    bad_ids.append(sid)
+
+            if bad_ids:
+                placeholders = ",".join("?" for _ in bad_ids)
+                conn.execute(f"DELETE FROM samples WHERE id IN ({placeholders})", bad_ids)
+                new_ver = self._bump_version(conn)
+            else:
+                new_ver = int(
+                    (conn.execute("SELECT value FROM dataset_meta WHERE key = 'dataset_version'").fetchone() or [0])[0]
+                )
+        return {"removed_samples": len(bad_ids), "dataset_version": new_ver}

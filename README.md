@@ -9,7 +9,7 @@ A minimalist, local-first web application for **American Sign Language (ASL) alp
 - **Persisted Practice & Confusion Tracking:** Learner practice attempts, mastered counts, and frequently confused letter pairs are stored in SQLite (`practice_attempts`), persisting across page refreshes and profile sign-ins.
 - **Privacy:** Raw webcam video stays in the browser (`getUserMedia`) by default and is never recorded or uploaded.
 
-> **Honest Status Notice:** No real multi-participant ASL image/video dataset is bundled in this repository, so the active static classifier starts **untrained** (`model_not_trained`). No simulated predictions or fabricated accuracy scores are shipped.
+> **Honest Dataset & Model Notice:** A stratified, evenly timestamp-spaced sample of real hand images across **all 26 letters (`A–Z`)** has been imported from [AI-Datasets/ASL-Alphabet-Dataset](https://github.com/AI-Datasets/ASL-Alphabet-Dataset) (commit `000cb1bdfc9bcfa96cbbfd2bf00448c8a4d96d7e`, **no LICENSE file present** in repo — verify rights before commercial redistribution). Using `models/hand_landmarker.task` (with white/pink border stripping and red/white skeleton inpainting), **3,636** normalized landmark samples (`24` static letters `A–I, K–Y`, both normal and horizontally mirrored hands) are stored in `data/signspeak.db`. Active model **`asl_knn_20261222_202707_6635`** achieves **`89.14%`** held-out accuracy (`0.8916` macro F1) across **884** isolated `Data/test/*` samples. `J` and `Z` images are saved locally under `data/asl_alphabet_github/` (single-frame poses only; record multi-frame dynamic sequences in **Dataset Collection** for live `J`/`Z` motion recognition).
 
 ---
 

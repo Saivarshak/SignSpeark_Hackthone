@@ -352,6 +352,8 @@ class ModelManager:
                 "motion_only_letters": list(ASL_MOTION_LETTERS),
                 "alphabet_standard": meta["alphabet_standard"],
                 "normalization_version": meta["normalization_version"],
+                "live_normalization_version": NORMALIZATION_VERSION,
+                "preprocessing_match": meta["normalization_version"] == NORMALIZATION_VERSION,
                 "confidence_threshold": meta["confidence_threshold"],
                 "split_mode": meta["split_mode"],
                 "participant_independent": meta["participant_independent"],
@@ -388,10 +390,31 @@ class ModelManager:
             self._training_in_progress = True
             self._last_train_error = None
         try:
-            records, dataset_version = self.repo.load_all_for_training()
-            if not records:
+            records_raw, dataset_version = self.repo.load_all_for_training()
+            if not records_raw:
                 raise ModelTrainingError(
                     "Dataset is empty. Collect genuine ASL static samples (A–I, K–Y) before training."
+                )
+
+            # Filter out any legacy corrupted/unnormalized vectors so scales never mix
+            records = []
+            skipped_unnormalized = 0
+            for r in records_raw:
+                vec = np.asarray(r["features"], dtype=np.float64)
+                if vec.shape != (FEATURE_COUNT,) or not np.all(np.isfinite(vec)):
+                    skipped_unnormalized += 1
+                    continue
+                wrist_norm = float(np.linalg.norm(vec[0:3]))
+                mid_mcp_norm = float(np.linalg.norm(vec[27:30]))
+                if wrist_norm > 1e-3 or abs(mid_mcp_norm - 1.0) > 1e-2:
+                    skipped_unnormalized += 1
+                    continue
+                records.append(r)
+
+            if not records:
+                raise ModelTrainingError(
+                    f"All {skipped_unnormalized} stored sample(s) failed wrist/palm-scale normalization checks. "
+                    "Remove unnormalized samples and collect genuine webcam samples."
                 )
 
             labels = sorted({r["label"] for r in records})
@@ -440,6 +463,10 @@ class ModelManager:
                 warnings.append(
                     f"Letters below recommended {self.settings.recommended_samples_min}–{self.settings.recommended_samples_max} samples: "
                     + ", ".join(below_rec[:10])
+                )
+            if skipped_unnormalized > 0:
+                warnings.append(
+                    f"Excluded {skipped_unnormalized} unnormalized/corrupted sample(s) whose wrist/palm-scale did not match {NORMALIZATION_VERSION}."
                 )
 
             X_train = np.asarray([records[i]["features"] for i in tr_idx], dtype=np.float64)
@@ -566,6 +593,9 @@ class ModelManager:
                     activated_tag = best["version_tag"]
                     self.reload()
 
+            with self._lock:
+                self._training_in_progress = False
+
             return {
                 "created_versions": created_versions,
                 "activated_version": activated_tag,
@@ -600,6 +630,206 @@ class ModelManager:
             raise FileNotFoundError(f"Artifact file missing at {path}.")
         return path
 
+    def import_model_bundle(
+        self,
+        *,
+        model_name: str,
+        model_filename: str,
+        model_bytes: bytes,
+        label_map_json: str | None = None,
+        preprocessing_json: str | None = None,
+        evaluation_report_json: str | None = None,
+        activate: bool = False,
+    ) -> dict[str, Any]:
+        """Validate, persist, register, and optionally activate an imported model bundle.
+
+        Accepts either:
+          - A `.zip` archive containing `model.joblib` + `label_map.json` (plus optional
+            `preprocessing.json` / `evaluation_report.json`), OR
+          - A standalone `.joblib` / `.pkl` estimator + `label_map_json` string.
+        """
+        import io
+        import re
+        import zipfile
+
+        safe_name = re.sub(r"[^a-zA-Z0-9_\-]+", "_", (model_name or "imported_model").strip()).strip("_")[:32] or "imported"
+        lower_fn = (model_filename or "").lower()
+        joblib_bytes: bytes | None = None
+        lm_raw = label_map_json
+        pp_raw = preprocessing_json
+        ev_raw = evaluation_report_json
+
+        if lower_fn.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(model_bytes)) as zf:
+                    names = {Path(n).name: n for n in zf.namelist() if not n.endswith("/")}
+                    if "model.joblib" not in names:
+                        raise ModelTrainingError("ZIP bundle is missing required 'model.joblib'.")
+                    if "label_map.json" not in names and not lm_raw:
+                        raise ModelTrainingError("ZIP bundle is missing required 'label_map.json'.")
+                    joblib_bytes = zf.read(names["model.joblib"])
+                    if not lm_raw and "label_map.json" in names:
+                        lm_raw = zf.read(names["label_map.json"]).decode("utf-8")
+                    if not pp_raw and "preprocessing.json" in names:
+                        pp_raw = zf.read(names["preprocessing.json"]).decode("utf-8")
+                    if not ev_raw and "evaluation_report.json" in names:
+                        ev_raw = zf.read(names["evaluation_report.json"]).decode("utf-8")
+            except zipfile.BadZipFile as exc:
+                raise ModelTrainingError(f"Invalid ZIP archive: {exc}") from exc
+        elif lower_fn.endswith((".joblib", ".pkl")):
+            joblib_bytes = model_bytes
+            if not lm_raw:
+                raise ModelTrainingError(
+                    "Standalone .joblib/.pkl import requires an associated 'label_map.json' file."
+                )
+        else:
+            raise ModelTrainingError("Unsupported model file format. Upload a .joblib, .pkl, or .zip bundle.")
+
+        if not joblib_bytes or len(joblib_bytes) < 16:
+            raise ModelTrainingError("Uploaded model file is empty or corrupted.")
+
+        # Parse & validate label_map.json
+        try:
+            label_map_obj = json.loads(lm_raw)  # type: ignore[arg-type]
+            if not isinstance(label_map_obj, dict) or not label_map_obj:
+                raise ValueError("label_map.json must be a non-empty JSON object (e.g. {'0': 'A', '1': 'B'}).")
+            label_map = {str(k): str(v).strip().upper() for k, v in label_map_obj.items()}
+        except Exception as exc:
+            raise ModelTrainingError(f"Invalid label_map.json: {exc}") from exc
+
+        # Parse & validate optional preprocessing.json
+        preprocessing_cfg = {
+            "normalization_version": NORMALIZATION_VERSION,
+            "feature_count": FEATURE_COUNT,
+            "min_hand_scale": self.settings.min_hand_scale,
+            "preserves_orientation": True,
+            "preserves_depth_z": True,
+            "includes_handedness": True,
+        }
+        if pp_raw:
+            try:
+                parsed_pp = json.loads(pp_raw)
+                if not isinstance(parsed_pp, dict):
+                    raise ValueError("preprocessing.json must be a JSON object.")
+                pp_ver = str(parsed_pp.get("normalization_version") or NORMALIZATION_VERSION)
+                pp_fc = int(parsed_pp.get("feature_count") or FEATURE_COUNT)
+                if pp_ver != NORMALIZATION_VERSION:
+                    raise ModelTrainingError(
+                        f"Incompatible preprocessing version '{pp_ver}' (expected '{NORMALIZATION_VERSION}')."
+                    )
+                if pp_fc != FEATURE_COUNT:
+                    raise ModelTrainingError(
+                        f"Incompatible feature_count {pp_fc} (expected {FEATURE_COUNT})."
+                    )
+                preprocessing_cfg = {**preprocessing_cfg, **parsed_pp}
+            except ModelTrainingError:
+                raise
+            except Exception as exc:
+                raise ModelTrainingError(f"Invalid preprocessing.json: {exc}") from exc
+
+        # Parse optional evaluation_report.json
+        eval_report: dict[str, Any] = {}
+        if ev_raw:
+            try:
+                parsed_ev = json.loads(ev_raw)
+                if isinstance(parsed_ev, dict):
+                    eval_report = parsed_ev
+            except Exception:
+                eval_report = {}
+
+        # Write to temporary directory & smoke-test load + predict_proba BEFORE committing to registry
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        version_tag = f"imp_{safe_name}_{stamp}_{uuid.uuid4().hex[:4]}"
+        ver_dir = self.settings.model_versions_dir / version_tag
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        model_path = ver_dir / "model.joblib"
+
+        try:
+            model_path.write_bytes(joblib_bytes)
+            loaded = joblib.load(model_path)
+            if not hasattr(loaded, "predict_proba") or not hasattr(loaded, "classes_"):
+                raise ModelTrainingError("Imported model must implement scikit-learn predict_proba() and classes_.")
+            model_classes = [str(c).strip().upper() for c in loaded.classes_]
+            if len(model_classes) < 2:
+                raise ModelTrainingError(f"Imported model has fewer than 2 classes: {model_classes}.")
+            mapped_classes = sorted(set(label_map.values()))
+            if set(model_classes) != set(mapped_classes):
+                raise ModelTrainingError(
+                    f"label_map.json classes {mapped_classes} do not match model.classes_ {sorted(set(model_classes))}."
+                )
+            # Smoke test 64-feature prediction
+            test_vec = np.zeros((1, FEATURE_COUNT), dtype=np.float64)
+            probs = loaded.predict_proba(test_vec)[0]
+            if len(probs) != len(model_classes) or not np.all(np.isfinite(probs)):
+                raise ModelTrainingError("Imported model failed 64-feature smoke-test prediction.")
+
+            # Infer model_type honestly
+            cls_name = type(loaded).__name__.lower()
+            if "pipeline" in cls_name and hasattr(loaded, "named_steps"):
+                inner = " ".join(type(s).__name__.lower() for s in loaded.named_steps.values())
+                model_type = "knn" if "kneighbors" in inner else ("random_forest" if "forest" in inner else "imported")
+            elif "forest" in cls_name:
+                model_type = "random_forest"
+            elif "kneighbors" in cls_name:
+                model_type = "knn"
+            else:
+                model_type = "imported"
+
+            (ver_dir / "label_map.json").write_text(json.dumps(label_map, indent=2), encoding="utf-8")
+            (ver_dir / "preprocessing.json").write_text(json.dumps(preprocessing_cfg, indent=2), encoding="utf-8")
+            (ver_dir / "evaluation_report.json").write_text(json.dumps(eval_report, indent=2), encoding="utf-8")
+
+            m_metrics = eval_report.get("metrics") if isinstance(eval_report, dict) else None
+            test_acc = m_metrics.get("accuracy") if isinstance(m_metrics, dict) else None
+            val_acc = m_metrics.get("validation_accuracy") if isinstance(m_metrics, dict) else None
+            train_acc = m_metrics.get("train_accuracy") if isinstance(m_metrics, dict) else None
+            macro_f1 = (
+                m_metrics.get("macro_avg", {}).get("f1_score")
+                if isinstance(m_metrics, dict) and isinstance(m_metrics.get("macro_avg"), dict)
+                else None
+            )
+
+            registered = self.repo.register_model_version(
+                {
+                    "version_tag": version_tag,
+                    "model_type": model_type,
+                    "storage_path": str(ver_dir),
+                    "alphabet_standard": ALPHABET_STANDARD,
+                    "normalization_version": str(preprocessing_cfg["normalization_version"]),
+                    "supported_letters": sorted(model_classes),
+                    "label_map": label_map,
+                    "preprocessing": preprocessing_cfg,
+                    "dataset_version": int(self.repo.get_version_info()["dataset_version"]),
+                    "dataset_sha256": f"imported:{model_filename}"[:64],
+                    "split_mode": str(eval_report.get("split_mode") or "imported_bundle"),
+                    "participant_independent": bool(eval_report.get("participant_independent", False)),
+                    "train_sample_count": int(eval_report.get("train_sample_count") or 0),
+                    "val_sample_count": int(eval_report.get("val_sample_count") or 0),
+                    "test_sample_count": int(eval_report.get("test_sample_count") or 0),
+                    "confidence_threshold": float(eval_report.get("confidence_threshold") or self.settings.default_confidence_threshold),
+                    "train_accuracy": train_acc,
+                    "val_accuracy": val_acc,
+                    "test_accuracy": test_acc,
+                    "macro_f1": macro_f1,
+                    "evaluation_report": eval_report,
+                    "evaluation_passed": True if test_acc is None else bool(float(test_acc) >= 0.5),
+                    "trained_at": str(eval_report.get("trained_at") or utc_now_iso()),
+                },
+                activate=False,
+            )
+            if activate:
+                self.repo.activate_model_version(version_tag)
+                self.reload()
+            return {
+                "imported_version": registered,
+                "activated": bool(activate),
+                "status": self.get_status(),
+            }
+        except Exception:
+            import shutil as _shutil
+            _shutil.rmtree(ver_dir, ignore_errors=True)
+            raise
+
     def predict(
         self,
         features: np.ndarray,
@@ -619,7 +849,11 @@ class ModelManager:
                     "confidence": None,
                     "margin": None,
                     "top_two": [],
+                    "top_three": [],
                     "probabilities": {},
+                    "training_normalization_version": status_info.get("normalization_version"),
+                    "live_normalization_version": NORMALIZATION_VERSION,
+                    "preprocessing_match": status_info.get("preprocessing_match", False),
                     "model_type": status_info.get("active_model_type"),
                     "model_version": status_info.get("active_version"),
                     "inference_ms": None,
@@ -639,6 +873,8 @@ class ModelManager:
         margin = float(top1_prob - top2_prob)
         prob_map = {k: round(v, 4) for k, v in ranked}
         top_two = [{"label": k, "probability": round(v, 4)} for k, v in ranked[:2]]
+        top_three = [{"label": k, "probability": round(v, 4)} for k, v in ranked[:3]]
+        preproc_match = meta["normalization_version"] == NORMALIZATION_VERSION
 
         if top1_prob < confidence_threshold:
             return {
@@ -649,11 +885,15 @@ class ModelManager:
                 "confidence": round(top1_prob, 4),
                 "margin": round(margin, 4),
                 "top_two": top_two,
+                "top_three": top_three,
                 "probabilities": prob_map,
+                "training_normalization_version": meta["normalization_version"],
+                "live_normalization_version": NORMALIZATION_VERSION,
+                "preprocessing_match": preproc_match,
                 "model_type": meta["model_type"],
                 "model_version": meta["version_tag"],
                 "inference_ms": inference_ms,
-                "message": f"Sign not recognized: confidence {top1_prob * 100:.1f}% is below {confidence_threshold * 100:.0f}% threshold.",
+                "message": f"Unrecognized sign. (Confidence {top1_prob * 100:.1f}% below {confidence_threshold * 100:.0f}% threshold.)",
             }
 
         if len(ranked) > 1 and margin < margin_threshold:
@@ -665,11 +905,15 @@ class ModelManager:
                 "confidence": round(top1_prob, 4),
                 "margin": round(margin, 4),
                 "top_two": top_two,
+                "top_three": top_three,
                 "probabilities": prob_map,
+                "training_normalization_version": meta["normalization_version"],
+                "live_normalization_version": NORMALIZATION_VERSION,
+                "preprocessing_match": preproc_match,
                 "model_type": meta["model_type"],
                 "model_version": meta["version_tag"],
                 "inference_ms": inference_ms,
-                "message": f"Sign not recognized: ambiguous top-2 margin {margin * 100:.1f}% ({ranked[0][0]} vs {ranked[1][0]}).",
+                "message": f"Unrecognized sign. (Ambiguous {ranked[0][0]} vs {ranked[1][0]}, margin {margin * 100:.1f}%.)",
             }
 
         return {
@@ -680,7 +924,11 @@ class ModelManager:
             "confidence": round(top1_prob, 4),
             "margin": round(margin, 4),
             "top_two": top_two,
+            "top_three": top_three,
             "probabilities": prob_map,
+            "training_normalization_version": meta["normalization_version"],
+            "live_normalization_version": NORMALIZATION_VERSION,
+            "preprocessing_match": preproc_match,
             "model_type": meta["model_type"],
             "model_version": meta["version_tag"],
             "inference_ms": inference_ms,
