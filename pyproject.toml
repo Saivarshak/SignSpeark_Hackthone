@@ -2,7 +2,7 @@
 name = "signspeak-asl"
 version = "2.0.0"
 description = "SignSpeak — Real-time ASL Hand-Sign to Text Translator (FastAPI + MediaPipe + scikit-learn)"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi==0.168.4",
     "uvicorn[standard]==0.58.0",
