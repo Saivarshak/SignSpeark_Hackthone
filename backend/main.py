@@ -603,6 +603,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "qr_svg_data_url": qr_data_url,
             "qr_error": qr_error,
             "qr_svg_url": f"/api/remote-camera/sessions/{sess.session_id}/qr.svg?token={sess.mobile_token}",
+            "code_expires_at": sess.code_expires_at,
             "expires_at": sess.expires_at,
             "ttl_seconds": remote_cam.ttl_seconds,
             "ice_servers": cfg.ice_servers,
@@ -648,7 +649,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         try:
             st = remote_cam.claim_mobile(sess, payload.token, allow_reconnect=True)
-            return {"ok": True, "status": st, "ice_servers": cfg.ice_servers}
+            return {
+                "ok": True,
+                "status": st,
+                "ice_servers": cfg.ice_servers,
+                "shared_store_enabled": remote_cam.shared_store_enabled,
+                "vercel_serverless": bool(cfg.data_dir.as_posix().startswith("/tmp/")),
+            }
         except ValueError as exc:
             raise HTTPException(status_code=410, detail="Pairing session has expired.") from exc
         except PermissionError as exc:
@@ -697,7 +704,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         sess = remote_cam.get_session(session_id)
         if sess is None:
-            return {"status": {"state": "expired", "session_id": session_id}, "events": [], "latest_seq": after}
+            return {
+                "status": {"state": "expired", "session_id": session_id},
+                "events": [],
+                "latest_seq": after,
+                "shared_store_enabled": remote_cam.shared_store_enabled,
+            }
         try:
             return remote_cam.poll_signals(sess, role, token, after_seq=after)
         except PermissionError as exc:

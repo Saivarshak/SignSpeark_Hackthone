@@ -374,6 +374,11 @@ async function ensureRemoteClient() {
           $("webcam-video").classList.toggle("mirrored", facing === "user");
           $("chk-mirror").checked = facing === "user";
         }
+        // Always ensure playback resumes smoothly after front/rear replaceTrack()
+        const vEl = $("webcam-video");
+        if (vEl && vEl.srcObject && vEl.paused) {
+          vEl.play().catch(() => {});
+        }
         showCamError("");
       } else if (code === "switching_camera") {
         $("hdr-camera-badge").textContent = "Camera: switching";

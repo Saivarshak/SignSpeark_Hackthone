@@ -721,3 +721,81 @@ def test_wireless_mobile_camera_pairing_qr_rest_and_ws_signaling(client: TestCli
     # Closing session cleans up and marks expired for further polling
     assert client.delete(f"/api/remote-camera/sessions/{sid}?token={pc_tok}").status_code == 200
     assert client.get(f"/api/remote-camera/sessions/{sid}/status?role=pc&token={pc_tok}").json()["state"] == "expired"
+
+
+def test_remote_camera_separate_code_ttl_and_atomic_redis_queues():
+    import json
+    import time
+    from backend.remote_camera import RemoteCameraManager
+
+    class FakeRedis:
+        def __init__(self):
+            self.kv = {}
+            self.lists = {}
+
+        def get_json(self, k):
+            return json.loads(self.kv[k]) if k in self.kv else None
+
+        def set_json(self, k, v, ttl_sec):
+            self.kv[k] = json.dumps(v)
+
+        def get_str(self, k):
+            return self.kv.get(k)
+
+        def set_str(self, k, v, ttl_sec):
+            self.kv[k] = str(v)
+
+        def incr(self, k, ttl_sec):
+            v = int(self.kv.get(k, 0)) + 1
+            self.kv[k] = str(v)
+            return v
+
+        def push_list_item(self, k, item, ttl_sec, max_len=120):
+            lst = self.lists.setdefault(k, [])
+            lst.append(json.dumps(item))
+            if len(lst) > max_len:
+                del lst[: len(lst) - max_len]
+            return len(lst)
+
+        def read_list_after(self, k, after_seq):
+            out = []
+            latest = after_seq
+            for raw in self.lists.get(k, []):
+                ev = json.loads(raw)
+                if ev["seq"] > after_seq:
+                    out.append(ev)
+                    latest = max(latest, ev["seq"])
+            return out, latest
+
+        def delete(self, *keys):
+            for k in keys:
+                self.kv.pop(k, None)
+                self.lists.pop(k, None)
+
+    fake = FakeRedis()
+    mgr = RemoteCameraManager(ttl_seconds=86400, code_ttl_seconds=120)
+    mgr._redis = fake  # Simulate multi-container Vercel serverless Redis store
+
+    sess = mgr.create_session()
+    assert mgr.shared_store_enabled is True
+    mgr.claim_mobile(sess, sess.mobile_token)
+
+    # Simulate pairing code expiration AFTER pairing succeeded — active session MUST stay alive!
+    loaded = mgr.get_session(sess.session_id)
+    assert loaded is not None
+    loaded.code_expires_at = time.time() - 10
+    mgr._save_meta_remote(loaded)
+    reloaded = mgr.get_session(sess.session_id)
+    assert reloaded is not None
+    assert reloaded.is_code_expired is False  # Already claimed!
+    assert reloaded.is_expired is False
+
+    # Concurrent signaling across separate simulated containers uses atomic Redis lists
+    mgr.post_signal(reloaded, "mobile", reloaded.mobile_token, "offer", {"sdp": "o1"})
+    mgr.post_signal(reloaded, "pc", reloaded.pc_token, "answer", {"sdp": "a1"})
+    mgr.post_signal(reloaded, "mobile", reloaded.mobile_token, "ice", {"cand": "c1"})
+
+    pc_ev = mgr.poll_signals(reloaded, "pc", reloaded.pc_token, after_seq=0)
+    mob_ev = mgr.poll_signals(reloaded, "mobile", reloaded.mobile_token, after_seq=0)
+    assert [e["type"] for e in pc_ev["events"]] == ["status", "offer", "ice"]
+    assert [e["type"] for e in mob_ev["events"]] == ["answer"]

@@ -22,10 +22,14 @@ let iceServers = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.
 let ws = null;
 let usePolling = false;
 let pollTimer = null;
+let pollIntervalMs = 700;
 let heartbeatTimer = null;
 let reconnectTimer = null;
 let statsTimer = null;
 let lastSeq = 0;
+let isVercelServerless = false;
+let sharedStoreEnabled = false;
+let offerInFlight = false;
 
 let pc = null;
 let activeVideoSender = null;
@@ -126,16 +130,24 @@ function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
 
-function startPolling() {
+function startPolling(intervalMs = 700) {
   stopPolling();
   usePolling = true;
+  pollIntervalMs = intervalMs;
   pollTimer = setInterval(async () => {
     if (!sessionId || !mobileToken || unpairedByUser) return;
     const res = await apiJson(
       `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal?role=mobile&token=${encodeURIComponent(mobileToken)}&after=${lastSeq}`
     ).catch(() => ({ ok: false, data: {} }));
     if (!res.ok) return;
+    const serverShared = Boolean(res.data.shared_store_enabled || sharedStoreEnabled);
     if (res.data.status && res.data.status.state === "expired") {
+      // CRITICAL: On Vercel without shared Redis, a cold serverless container does NOT
+      // mean the session expired — NEVER kill an active live WebRTC P2P stream!
+      const p2pLive = Boolean(pc && (pc.connectionState === "connected" || pc.connectionState === "connecting"));
+      if (p2pLive || !serverShared) {
+        return;
+      }
       handleExpired();
       return;
     }
@@ -144,11 +156,16 @@ function startPolling() {
     for (const ev of events) {
       await handleSignal(ev.type, ev.payload);
     }
-  }, 650);
+  }, pollIntervalMs);
 }
 
 function connectSignaling() {
   if (unpairedByUser) return;
+  // Vercel serverless functions do not support persistent WebSockets — go straight to polling
+  if (isVercelServerless) {
+    startPolling(cameraActive && pc && pc.connectionState === "connected" ? 2500 : 700);
+    return;
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${proto}//${location.host}/ws/remote-camera/${encodeURIComponent(sessionId)}?role=mobile&token=${encodeURIComponent(mobileToken)}`;
 
@@ -265,15 +282,18 @@ function createPeerConnection() {
       sendSignal("status", { state: "streaming", facing: facingMode });
       showInfo("");
       showErr("");
+      if (usePolling && pollIntervalMs !== 2500) startPolling(2500);
       startAdaptiveQualityMonitor();
     } else if (st === "connecting") {
       if (!switchingCamera) setBadges("Reconnecting", "badge-info", "Paired", "Connecting video…");
     } else if (st === "disconnected") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
+        if (usePolling && pollIntervalMs !== 700) startPolling(700);
         scheduleAutoReconnect("network blip");
       }
     } else if (st === "failed") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
+        if (usePolling && pollIntervalMs !== 700) startPolling(700);
         showErr("Connection lost — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
         scheduleAutoReconnect("ICE failed");
       }
@@ -366,16 +386,21 @@ function updateLocalPreview(stream, isFront) {
 }
 
 async function startOffer() {
-  if (!localStream || stoppedByUser || unpairedByUser) return;
-  const conn = createPeerConnection();
-  const track = localStream.getVideoTracks()[0];
-  if (!track) return;
-  activeVideoSender = conn.addTrack(track, localStream);
-  await applyAdaptiveVideoParams(activeVideoSender);
-  const offer = await conn.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
-  await conn.setLocalDescription(offer);
-  await sendSignal("offer", conn.localDescription.toJSON());
-  setBadges("Reconnecting", "badge-info", "Paired", "Sending video…");
+  if (!localStream || stoppedByUser || unpairedByUser || offerInFlight) return;
+  offerInFlight = true;
+  try {
+    const conn = createPeerConnection();
+    const track = localStream.getVideoTracks()[0];
+    if (!track) return;
+    activeVideoSender = conn.addTrack(track, localStream);
+    await applyAdaptiveVideoParams(activeVideoSender);
+    const offer = await conn.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+    await conn.setLocalDescription(offer);
+    await sendSignal("offer", conn.localDescription.toJSON());
+    setBadges("Reconnecting", "badge-info", "Paired", "Sending video…");
+  } finally {
+    offerInFlight = false;
+  }
 }
 
 async function startMobileCamera() {
@@ -567,6 +592,8 @@ async function claimAndConnect() {
   }
   unpairedByUser = false;
   iceServers = res.data.ice_servers || iceServers;
+  isVercelServerless = Boolean(res.data.vercel_serverless);
+  sharedStoreEnabled = Boolean(res.data.shared_store_enabled);
   $("mob-pair-card").classList.add("hidden");
   $("mob-cam-card").classList.remove("hidden");
   $("mob-session-desc").textContent = `Paired${pairingCode ? ` (${pairingCode})` : ""} — stays paired until you unpair.`;

@@ -35,8 +35,10 @@ export class RemoteMobileCameraClient {
     this.pc = null;
     this.usePolling = false;
     this.pollTimer = null;
+    this.pollIntervalMs = 700;
     this.heartbeatTimer = null;
     this.autoRetryTimer = null;
+    this.offerInFlight = false;
     this.lastSeq = 0;
     this.closed = false;
     this.stoppedByUser = false;
@@ -113,9 +115,10 @@ export class RemoteMobileCameraClient {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   }
 
-  _startPolling() {
+  _startPolling(intervalMs = 700) {
     this._stopPolling();
     this.usePolling = true;
+    this.pollIntervalMs = intervalMs;
     this.pollTimer = setInterval(async () => {
       if (!this.session || this.closed) return;
       try {
@@ -125,7 +128,14 @@ export class RemoteMobileCameraClient {
         );
         if (!res.ok) return;
         const data = await res.json();
+        const serverShared = Boolean(data.shared_store_enabled || (this.session && this.session.shared_store_enabled));
         if (data.status && data.status.state === "expired") {
+          // NEVER kill an active live WebRTC P2P stream because a cold Vercel container
+          // without Redis returned `expired`!
+          const p2pLive = Boolean(this.pc && (this.pc.connectionState === "connected" || this.pc.connectionState === "connecting"));
+          if (p2pLive || !serverShared) {
+            return;
+          }
           this.emitState("disconnected", "Disconnected");
           this._stopPolling();
           return;
@@ -136,11 +146,16 @@ export class RemoteMobileCameraClient {
           await this._handleSignal(ev.type, ev.payload);
         }
       } catch (_e) {}
-    }, 650);
+    }, this.pollIntervalMs);
   }
 
   _connectSignaling() {
     if (!this.session || this.closed) return;
+    // Vercel serverless functions do not support persistent WebSockets — go straight to polling
+    if (this.session.vercel_serverless) {
+      this._startPolling(this.pc && this.pc.connectionState === "connected" ? 2500 : 700);
+      return;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl =
       `${proto}//${location.host}/ws/remote-camera/${encodeURIComponent(this.session.session_id)}` +
@@ -230,14 +245,17 @@ export class RemoteMobileCameraClient {
       const st = this.pc.connectionState;
       if (st === "connected") {
         if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+        if (this.usePolling && this.pollIntervalMs !== 2500) this._startPolling(2500);
         this.emitState("streaming", "Connected");
       } else if (st === "disconnected") {
         if (!this.stoppedByUser) {
+          if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
           this.emitState("reconnecting", "Reconnecting");
           this._scheduleAutoRetry();
         }
       } else if (st === "failed") {
         if (!this.stoppedByUser) {
+          if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
           this.emitState("reconnecting", "Reconnecting", {
             error: "WebRTC stream interrupted — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).",
           });
@@ -250,13 +268,19 @@ export class RemoteMobileCameraClient {
 
   async _handleSignal(type, payload) {
     if (type === "offer" && payload) {
-      this.stoppedByUser = false;
-      const conn = this._createPeerConnection();
-      await conn.setRemoteDescription(new RTCSessionDescription(payload));
-      const answer = await conn.createAnswer();
-      await conn.setLocalDescription(answer);
-      await this._sendSignal("answer", conn.localDescription.toJSON());
-      this.emitState("paired", "Connected");
+      if (this.offerInFlight) return;
+      this.offerInFlight = true;
+      try {
+        this.stoppedByUser = false;
+        const conn = this._createPeerConnection();
+        await conn.setRemoteDescription(new RTCSessionDescription(payload));
+        const answer = await conn.createAnswer();
+        await conn.setLocalDescription(answer);
+        await this._sendSignal("answer", conn.localDescription.toJSON());
+        this.emitState("paired", "Connected");
+      } finally {
+        this.offerInFlight = false;
+      }
     } else if (type === "ice" && this.pc && payload) {
       try {
         await this.pc.addIceCandidate(new RTCIceCandidate(payload));
