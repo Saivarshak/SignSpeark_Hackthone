@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,6 +21,7 @@ from backend.database import DatasetRepository, DuplicateRequestError
 from backend.dynamic_ml import DynamicModelManager, DynamicTrainingError
 from backend.ml import ModelManager, ModelTrainingError
 from backend.preprocessing import FEATURE_COUNT, NORMALIZATION_VERSION, PreprocessingError, preprocess_landmarks, validate_feature_vector
+from backend.remote_camera import RemoteCameraManager
 from backend.schemas import (
     AppSettingsUpdateRequest,
     ClearDatasetRequest,
@@ -32,6 +33,8 @@ from backend.schemas import (
     PredictRequest,
     RecordingCreateRequest,
     RecordingRenameRequest,
+    RemoteClaimRequest,
+    RemoteSignalRequest,
     SampleCreateRequest,
     SampleUpdateRequest,
     TrainModelsRequest,
@@ -45,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     repo = DatasetRepository(cfg.db_path)
     models = ModelManager(cfg, repo)
     dynamic_models = DynamicModelManager(cfg, repo)
+    remote_cam = RemoteCameraManager(ttl_seconds=cfg.remote_session_ttl_sec)
 
     app = FastAPI(
         title="SignSpeak — ASL Hand-Sign to Text API",
@@ -72,6 +76,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.repo = repo
     app.state.models = models
     app.state.dynamic_models = dynamic_models
+    app.state.remote_cam = remote_cam
 
     default_user_settings = {
         "preferred_camera_id": "",
@@ -533,6 +538,161 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if f.landmarks is not None and len(f.landmarks) == 21
         ]
         return dynamic_models.predict_sequence(frames, confidence_threshold=payload.confidence_threshold)
+
+    # ------------------------------------------------------------------
+    # Wireless Mobile Camera (WebRTC Pairing, QR SVG & Signaling)
+    # ------------------------------------------------------------------
+    def _build_mobile_pairing_url(request: Request, session_id: str, mobile_token: str) -> tuple[str, bool]:
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        scheme = fwd_proto if fwd_proto in ("http", "https") else request.url.scheme
+        host = fwd_host or request.headers.get("host") or f"{cfg.host}:{cfg.port}"
+        is_localhost = host.startswith("127.0.0.1") or host.startswith("localhost")
+        insecure_warning = scheme != "https" and not is_localhost
+        url = f"{scheme}://{host}/mobile?session={session_id}&token={mobile_token}"
+        return url, insecure_warning
+
+    @app.get("/mobile", include_in_schema=False)
+    def serve_mobile_camera_page():
+        mobile_html = cfg.frontend_dir / "mobile.html"
+        if not mobile_html.exists():
+            return PlainTextResponse("mobile.html not found.", status_code=404)
+        return FileResponse(mobile_html, media_type="text/html; charset=utf-8")
+
+    @app.post("/api/remote-camera/sessions", status_code=201, tags=["Remote Camera"])
+    def create_remote_camera_session(request: Request):
+        sess = remote_cam.create_session()
+        mobile_url, insecure_http = _build_mobile_pairing_url(request, sess.session_id, sess.mobile_token)
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").lower()
+        is_loopback = host.startswith("127.0.0.1") or host.startswith("localhost")
+        return {
+            "session_id": sess.session_id,
+            "pairing_code": sess.pairing_code,
+            "pc_token": sess.pc_token,
+            "mobile_token": sess.mobile_token,
+            "mobile_url": mobile_url,
+            "qr_svg_url": f"/api/remote-camera/sessions/{sess.session_id}/qr.svg?token={sess.mobile_token}",
+            "expires_at": sess.expires_at,
+            "ttl_seconds": remote_cam.ttl_seconds,
+            "ice_servers": cfg.ice_servers,
+            "turn_configured": bool(cfg.turn_urls.strip()),
+            "is_loopback_url": is_loopback,
+            "insecure_http": insecure_http,
+            "vercel_serverless": bool(cfg.data_dir.as_posix().startswith("/tmp/")),
+            "status": sess.to_public_status("pc"),
+        }
+
+    @app.get("/api/remote-camera/sessions/{session_id}/qr.svg", tags=["Remote Camera"])
+    def get_remote_camera_qr_svg(request: Request, session_id: str, token: str = Query(...)):
+        import io
+        import segno
+
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
+        if not remote_cam.verify_token(sess, "mobile", token):
+            raise HTTPException(status_code=403, detail="Invalid pairing token.")
+        mobile_url, _ = _build_mobile_pairing_url(request, sess.session_id, sess.mobile_token)
+        buf = io.BytesIO()
+        segno.make(mobile_url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#0f172a", light="#ffffff")
+        return Response(content=buf.getvalue(), media_type="image/svg+xml; charset=utf-8")
+
+    @app.get("/api/remote-camera/sessions/by-code/{code}", tags=["Remote Camera"])
+    def lookup_remote_camera_by_code(code: str):
+        sess = remote_cam.lookup_by_code(code)
+        if sess is None or sess.is_expired:
+            raise HTTPException(status_code=404, detail="Pairing code not found or expired.")
+        return {
+            "session_id": sess.session_id,
+            "pairing_code": sess.pairing_code,
+            "mobile_token": sess.mobile_token,
+            "ice_servers": cfg.ice_servers,
+            "status": sess.to_public_status("mobile"),
+        }
+
+    @app.post("/api/remote-camera/sessions/{session_id}/claim", tags=["Remote Camera"])
+    def claim_remote_camera_session(session_id: str, payload: RemoteClaimRequest):
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
+        try:
+            st = remote_cam.claim_mobile(sess, payload.token, allow_reconnect=True)
+            return {"ok": True, "status": st, "ice_servers": cfg.ice_servers}
+        except ValueError as exc:
+            raise HTTPException(status_code=410, detail="Pairing session has expired.") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Unauthorized pairing token.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail="Session already paired with another phone.") from exc
+
+    @app.get("/api/remote-camera/sessions/{session_id}/status", tags=["Remote Camera"])
+    def get_remote_camera_status(session_id: str, role: str = Query(...), token: str = Query(...)):
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            return {"state": "expired", "session_id": session_id}
+        if not remote_cam.verify_token(sess, role, token):
+            raise HTTPException(status_code=403, detail="Invalid session token.")
+        return sess.to_public_status(role)
+
+    @app.post("/api/remote-camera/sessions/{session_id}/signal", tags=["Remote Camera"])
+    def post_remote_camera_signal(session_id: str, payload: RemoteSignalRequest):
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
+        try:
+            ev = remote_cam.post_signal(sess, payload.role, payload.token, payload.type, payload.payload)
+            return {"ok": True, "seq": ev["seq"]}
+        except ValueError as exc:
+            raise HTTPException(status_code=410, detail="Pairing session expired.") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token.") from exc
+
+    @app.get("/api/remote-camera/sessions/{session_id}/signal", tags=["Remote Camera"])
+    def poll_remote_camera_signals(
+        session_id: str,
+        role: str = Query(...),
+        token: str = Query(...),
+        after: int = Query(default=0, ge=0),
+    ):
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            return {"status": {"state": "expired", "session_id": session_id}, "events": [], "latest_seq": after}
+        try:
+            return remote_cam.poll_signals(sess, role, token, after_seq=after)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token.") from exc
+
+    @app.delete("/api/remote-camera/sessions/{session_id}", tags=["Remote Camera"])
+    def close_remote_camera_session(session_id: str, token: str = Query(...)):
+        try:
+            return remote_cam.close_session(session_id, token)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Pairing session not found.") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token.") from exc
+
+    @app.websocket("/ws/remote-camera/{session_id}")
+    async def ws_remote_camera(ws: WebSocket, session_id: str, role: str = Query(...), token: str = Query(...)):
+        sess = remote_cam.get_session(session_id)
+        if sess is None or sess.is_expired:
+            await ws.close(code=4404, reason="Session expired or not found")
+            return
+        if not remote_cam.verify_token(sess, role, token):
+            await ws.close(code=4403, reason="Invalid pairing token")
+            return
+        await ws.accept()
+        await remote_cam.attach_ws(sess, role, ws)
+        try:
+            while True:
+                msg = await ws.receive_json()
+                if isinstance(msg, dict):
+                    await remote_cam.forward_ws_message(sess, role, msg)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            await remote_cam.detach_ws(sess, role, ws)
 
     # ------------------------------------------------------------------
     # Static Frontend & Local MediaPipe Asset

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -130,6 +131,28 @@ class Settings:
 
     # Optional CORS origins (comma-separated)
     cors_origins: str = field(default_factory=lambda: os.getenv("CORS_ORIGINS", ""))
+
+    # Wireless Mobile Camera (WebRTC signaling + optional TURN relay)
+    remote_session_ttl_sec: int = field(default_factory=lambda: max(60, _env_int("REMOTE_SESSION_TTL_SEC", 900)))
+    turn_urls: str = field(default_factory=lambda: os.getenv("TURN_URLS", ""))
+    turn_username: str = field(default_factory=lambda: os.getenv("TURN_USERNAME", ""))
+    turn_credential: str = field(default_factory=lambda: os.getenv("TURN_CREDENTIAL", ""))
+
+    @property
+    def ice_servers(self) -> list[dict[str, Any]]:
+        servers: list[dict[str, Any]] = [
+            {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
+        ]
+        if self.turn_urls.strip():
+            entry: dict[str, Any] = {
+                "urls": [u.strip() for u in self.turn_urls.split(",") if u.strip()],
+            }
+            if self.turn_username.strip():
+                entry["username"] = self.turn_username.strip()
+            if self.turn_credential.strip():
+                entry["credential"] = self.turn_credential.strip()
+            servers.append(entry)
+        return servers
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).resolve()

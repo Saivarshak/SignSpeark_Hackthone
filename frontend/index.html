@@ -129,7 +129,14 @@
             </div>
             <div class="card-body">
               <div style="display:flex;flex-wrap:wrap;gap:0.6rem;align-items:flex-end;margin-bottom:0.75rem;">
-                <div class="field" style="flex:1 1 180px;min-width:150px;">
+                <div class="field" style="flex:0 1 190px;min-width:155px;">
+                  <label for="camera-source-select">Camera Source</label>
+                  <select id="camera-source-select">
+                    <option value="pc" selected>Laptop/PC Webcam</option>
+                    <option value="mobile">Mobile Phone Camera</option>
+                  </select>
+                </div>
+                <div class="field" id="pc-camera-select-wrap" style="flex:1 1 180px;min-width:150px;">
                   <label for="camera-select">Camera Device</label>
                   <select id="camera-select">
                     <option value="">Default camera</option>
@@ -140,12 +147,50 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                     Start Camera
                   </button>
+                  <button type="button" id="btn-connect-mobile" class="btn btn-sm">Connect Mobile Camera</button>
                   <button type="button" id="btn-cam-stop" class="btn btn-danger btn-sm" disabled>Stop Camera</button>
-                  <button type="button" id="btn-cam-switch" class="btn btn-sm" title="Switch to next available camera">Switch Camera</button>
+                  <button type="button" id="btn-cam-switch" class="btn btn-sm" title="Switch between available cameras or mobile source">Switch Camera</button>
                 </div>
               </div>
 
-              <div id="cam-error-box" class="alert alert-danger hidden" role="alert"></div>
+              <!-- Wireless Mobile Camera Pairing Panel -->
+              <div id="mobile-pair-panel" class="hidden" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:12px;padding:0.85rem;margin-bottom:0.75rem;">
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.65rem;">
+                  <div>
+                    <strong style="font-size:0.9rem;">Wireless Mobile Camera (WebRTC)</strong>
+                    <div style="font-size:0.76rem;color:var(--text-muted);">Scan with your phone on the same Wi-Fi — no USB cable or extra app required.</div>
+                  </div>
+                  <span id="mobile-conn-badge" class="badge badge-neutral">Waiting for mobile connection</span>
+                </div>
+                <div id="mobile-url-warn" class="alert alert-warn hidden" style="font-size:0.78rem;margin-bottom:0.65rem;"></div>
+                <div style="display:flex;flex-wrap:wrap;gap:0.9rem;align-items:center;">
+                  <div style="background:#fff;border:1px solid var(--border);border-radius:10px;padding:0.45rem;width:148px;height:148px;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+                    <img id="mobile-qr-img" alt="QR code to pair mobile phone camera" style="width:134px;height:134px;display:none;">
+                    <span id="mobile-qr-placeholder" style="font-size:0.74rem;color:var(--text-muted);text-align:center;">Click Connect Mobile Camera to generate QR</span>
+                  </div>
+                  <div style="flex:1;min-width:210px;">
+                    <div style="font-size:0.74rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;font-weight:700;">Pairing Code</div>
+                    <div id="mobile-pair-code" style="font-family:monospace;font-size:1.55rem;font-weight:800;letter-spacing:0.16em;color:var(--indigo);margin:0.15rem 0 0.4rem;">——————</div>
+                    <div style="display:flex;gap:0.4rem;align-items:center;margin-bottom:0.55rem;">
+                      <input type="text" id="mobile-pair-url" readonly placeholder="Pairing URL will appear here" style="flex:1;padding:0.32rem 0.5rem;border:1px solid var(--border-strong);border-radius:8px;font-size:0.74rem;background:#fff;">
+                      <button type="button" id="btn-copy-mobile-url" class="btn btn-sm">Copy</button>
+                    </div>
+                    <div class="btn-group">
+                      <button type="button" id="btn-new-qr" class="btn btn-primary btn-sm">Generate New QR Code</button>
+                      <button type="button" id="btn-mobile-retry" class="btn btn-sm" disabled>Retry Connection</button>
+                      <button type="button" id="btn-mobile-disconnect" class="btn btn-danger btn-sm" disabled>Disconnect Mobile Camera</button>
+                      <button type="button" id="btn-switch-to-pc" class="btn btn-sm">Switch to PC Webcam</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="cam-error-box" class="alert alert-danger hidden" role="alert">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem;">
+                  <span id="cam-error-text"></span>
+                  <button type="button" id="btn-fallback-mobile" class="btn btn-primary btn-sm hidden">Connect Mobile Phone Instead</button>
+                </div>
+              </div>
               <div id="tracker-error-box" class="alert alert-warn hidden" role="status"></div>
 
               <div class="camera-stage">

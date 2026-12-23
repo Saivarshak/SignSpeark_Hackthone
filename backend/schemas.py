@@ -235,3 +235,14 @@ class ImportModelRequest(BaseModel):
     preprocessing_json: str | None = Field(default=None)
     evaluation_report_json: str | None = Field(default=None)
     activate: bool = Field(default=False)
+
+
+class RemoteSignalRequest(BaseModel):
+    role: Literal["pc", "mobile"]
+    token: str = Field(..., min_length=6, max_length=128)
+    type: Literal["offer", "answer", "ice", "status", "disconnect", "retry"]
+    payload: dict | list | str | None = None
+
+
+class RemoteClaimRequest(BaseModel):
+    token: str = Field(..., min_length=6, max_length=128)

@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>SignSpeak — Mobile Wireless Camera</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/css/styles.css">
+  <style>
+    body { background: var(--bg); }
+    .mob-wrap {
+      max-width: 520px;
+      margin: 0 auto;
+      padding: 1rem 0.9rem 2rem;
+    }
+    .mob-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+    .mob-brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+    .mob-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      max-height: 56vh;
+      background: #0f172a;
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid #1e293b;
+      margin-bottom: 0.85rem;
+    }
+    .mob-stage video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .mob-stage video.mirrored {
+      transform: scaleX(-1);
+    }
+    .mob-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.55rem;
+    }
+    .mob-actions .btn-full {
+      grid-column: 1 / -1;
+    }
+  </style>
+</head>
+<body>
+  <main class="mob-wrap">
+    <header class="mob-header">
+      <div class="mob-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>
+            <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title">SignSpeak Mobile</div>
+          <div class="brand-sub">Wireless Webcam (Video Only)</div>
+        </div>
+      </div>
+      <span id="mob-conn-badge" class="badge badge-neutral">Not paired</span>
+    </header>
+
+    <div id="mob-https-warn" class="alert alert-danger hidden" role="alert">
+      <strong>HTTPS required for mobile cameras:</strong> Mobile browsers block camera access over plain HTTP.
+      Open this pairing link using <code>https://</code> (such as your Vercel deployment or an HTTPS tunnel).
+    </div>
+
+    <div id="mob-error-box" class="alert alert-danger hidden" role="alert"></div>
+    <div id="mob-info-box" class="alert alert-info hidden" role="status"></div>
+
+    <!-- Manual Pairing Code Card (shown when no URL session/token) -->
+    <section id="mob-pair-card" class="card hidden">
+      <div class="card-header">
+        <div>
+          <h1 class="card-title">Pair with PC</h1>
+          <div class="card-desc">Scan the QR code on your PC or enter the 6-character code shown there.</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="field" style="margin-bottom:0.75rem;">
+          <label for="mob-code-input">6-Character Pairing Code</label>
+          <input type="text" id="mob-code-input" maxlength="8" placeholder="e.g. A7K9P2" style="text-transform:uppercase;letter-spacing:0.15em;font-weight:700;text-align:center;">
+        </div>
+        <button type="button" id="btn-mob-pair" class="btn btn-primary" style="width:100%;">Connect to PC</button>
+      </div>
+    </section>
+
+    <!-- Live Mobile Streaming Card -->
+    <section id="mob-cam-card" class="card">
+      <div class="card-header">
+        <div>
+          <h1 class="card-title">Wireless Camera Stream</h1>
+          <div class="card-desc" id="mob-session-desc">Pairing session ready — video only (no microphone).</div>
+        </div>
+        <span id="mob-facing-badge" class="badge badge-indigo">Rear</span>
+      </div>
+      <div class="card-body">
+        <div class="mob-stage">
+          <div class="camera-hud">
+            <span class="hud-pill" id="mob-hud-status">Camera off</span>
+            <span class="hud-pill" id="mob-hud-res">—</span>
+          </div>
+          <div id="mob-placeholder" class="camera-placeholder">
+            <div class="camera-placeholder-icon">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+              </svg>
+            </div>
+            <div>Tap <strong>Start Mobile Camera</strong> to stream your hand sign to the PC.</div>
+            <div style="font-size:0.78rem;color:#94a3b8;margin-top:0.35rem;">Rear camera is recommended. Microphone is never requested.</div>
+          </div>
+          <video id="mob-video" autoplay playsinline muted class="hidden"></video>
+        </div>
+
+        <div class="telemetry-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0;margin-bottom:0.85rem;">
+          <div class="tel-cell">
+            <div class="tel-label">Pairing Status</div>
+            <div class="tel-val" id="mob-pair-status">Checking…</div>
+          </div>
+          <div class="tel-cell">
+            <div class="tel-label">Video Stream</div>
+            <div class="tel-val" id="mob-rtc-status">Idle</div>
+          </div>
+        </div>
+
+        <div class="mob-actions">
+          <button type="button" id="btn-mob-start" class="btn btn-primary btn-full">Start Mobile Camera</button>
+          <button type="button" id="btn-mob-stop" class="btn btn-danger" disabled>Stop Camera</button>
+          <button type="button" id="btn-mob-switch" class="btn">Switch Front/Rear</button>
+          <button type="button" id="btn-mob-disconnect" class="btn btn-full">Disconnect</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body" style="font-size:0.8rem;color:var(--text-secondary);">
+        <strong>Camera Permission &amp; Privacy:</strong>
+        <ul style="margin:0.35rem 0 0;padding-left:1.1rem;">
+          <li>Allow <strong>Camera</strong> when prompted. Microphone, contacts, and location are never requested.</li>
+          <li>Video streams directly peer-to-peer via encrypted WebRTC and is never recorded or stored.</li>
+          <li>Keep this tab open and screen awake while signing. Use the rear camera pointed at your hand in good light.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/mobile_camera.js"></script>
+</body>
+</html>

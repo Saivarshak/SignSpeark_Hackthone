@@ -1,6 +1,7 @@
 import { HandDetector, drawReplayFrame } from "./hand_detector.js";
 import { TemporalRecognizer } from "./recognizer.js";
 import { SpeechHelper } from "./speech.js";
+import { RemoteMobileCameraClient } from "./remote_camera_pc.js";
 import {
   getLetterStatus,
   measureVideoBrightness,
@@ -74,6 +75,8 @@ let lastMotionLabel = null;
 
 let stream = null;
 let cameraRunning = false;
+let cameraSource = "pc"; // "pc" | "mobile"
+let remoteMobileClient = null;
 let translating = false;
 let availableDevices = [];
 let rafId = null;
@@ -314,14 +317,157 @@ async function populateCameraDevices() {
   }
 }
 
-function showCamError(msg) {
+function showCamError(msg, { offerMobileFallback = false } = {}) {
   const box = $("cam-error-box");
+  const txt = $("cam-error-text");
+  const fbBtn = $("btn-fallback-mobile");
   if (!msg) {
     box.classList.add("hidden");
+    if (fbBtn) fbBtn.classList.add("hidden");
     return;
   }
-  box.textContent = msg;
+  if (txt) txt.textContent = msg;
+  else box.textContent = msg;
+  if (fbBtn) fbBtn.classList.toggle("hidden", !offerMobileFallback);
   box.classList.remove("hidden");
+}
+
+function setMobileConnBadge(code, label) {
+  const badge = $("mobile-conn-badge");
+  if (!badge) return;
+  badge.textContent = label;
+  const clsMap = {
+    waiting: "badge-info",
+    paired: "badge-indigo",
+    permission_required: "badge-warn",
+    streaming: "badge-success",
+    interrupted: "badge-warn",
+    disconnected: "badge-neutral",
+    expired: "badge-danger",
+  };
+  badge.className = `badge ${clsMap[code] || "badge-neutral"}`;
+}
+
+function setCameraSourceUI(src) {
+  cameraSource = src === "mobile" ? "mobile" : "pc";
+  if ($("camera-source-select")) $("camera-source-select").value = cameraSource;
+  if ($("pc-camera-select-wrap")) $("pc-camera-select-wrap").classList.toggle("hidden", cameraSource === "mobile");
+  if ($("mobile-pair-panel")) $("mobile-pair-panel").classList.toggle("hidden", cameraSource !== "mobile");
+  if ($("btn-cam-start")) $("btn-cam-start").classList.toggle("hidden", cameraSource === "mobile");
+}
+
+async function ensureRemoteClient() {
+  if (remoteMobileClient) return remoteMobileClient;
+  remoteMobileClient = new RemoteMobileCameraClient({
+    onState: ({ code, label, error }) => {
+      setMobileConnBadge(code, label);
+      if (code === "streaming") {
+        $("hdr-camera-badge").textContent = "Camera: mobile live";
+        $("hdr-camera-badge").className = "badge badge-success";
+        $("cam-status-text").textContent = "Status: receiving mobile video";
+        $("overlay-state-chip").textContent = "Mobile Live";
+        showCamError("");
+      } else if (code === "interrupted") {
+        $("hdr-camera-badge").textContent = "Camera: interrupted";
+        $("hdr-camera-badge").className = "badge badge-warn";
+        if (error) showCamError(error);
+      } else if (code === "disconnected" || code === "expired") {
+        $("hdr-camera-badge").textContent = "Camera: off";
+        $("hdr-camera-badge").className = "badge badge-neutral";
+      }
+      if ($("btn-mobile-retry")) $("btn-mobile-retry").disabled = !["paired", "interrupted", "disconnected"].includes(code);
+      if ($("btn-mobile-disconnect")) $("btn-mobile-disconnect").disabled = code === "disconnected" || code === "expired";
+    },
+    onStream: async (remoteStream) => {
+      // Feed the incoming mobile WebRTC video DIRECTLY into the existing MediaPipe + ASL pipeline!
+      const video = $("webcam-video");
+      stream = remoteStream;
+      video.srcObject = remoteStream;
+      await video.play().catch(() => {});
+      video.classList.remove("hidden");
+      video.classList.toggle("mirrored", $("chk-mirror").checked);
+      $("landmark-canvas").classList.remove("hidden");
+      $("cam-placeholder").classList.add("hidden");
+      $("btn-cam-stop").disabled = false;
+
+      cameraRunning = true;
+      await loadModelStatus();
+      await ensureDetectorReady();
+      if (modelStatus && modelStatus.ready) {
+        setTranslating(true);
+        setTranslatorIdleState("waiting_hand");
+      } else {
+        setTranslating(false);
+        setTranslatorIdleState("no_model");
+      }
+      remoteMobileClient.startFreezeWatchdog(video);
+      fpsFrames = 0;
+      fpsStart = performance.now();
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(frameLoop);
+    },
+    onStreamEnded: () => {
+      stopCamera({ keepMobilePanel: true });
+      setMobileConnBadge("disconnected", "Mobile disconnected");
+    },
+  });
+  return remoteMobileClient;
+}
+
+async function connectMobileCamera() {
+  showCamError("");
+  stopCamera({ keepMobilePanel: true });
+  setCameraSourceUI("mobile");
+  setMobileConnBadge("waiting", "Generating QR…");
+
+  const client = await ensureRemoteClient();
+  try {
+    const sess = await client.createSession();
+    $("mobile-pair-code").textContent = sess.pairing_code || "—";
+    $("mobile-pair-url").value = sess.mobile_url || "";
+    const qrImg = $("mobile-qr-img");
+    qrImg.src = sess.qr_svg_url;
+    qrImg.style.display = "block";
+    $("mobile-qr-placeholder").style.display = "none";
+    $("btn-mobile-disconnect").disabled = false;
+    $("btn-mobile-retry").disabled = false;
+
+    const warn = $("mobile-url-warn");
+    if (sess.is_loopback_url) {
+      warn.innerHTML =
+        "<strong>Notice:</strong> You opened SignSpeak on <code>127.0.0.1 / localhost</code>, which your phone cannot reach directly. " +
+        "Open the deployed <strong>HTTPS</strong> URL (e.g., your Vercel app) to scan with your phone over Wi-Fi.";
+      warn.classList.remove("hidden");
+    } else if (sess.insecure_http) {
+      warn.innerHTML =
+        "<strong>HTTPS required:</strong> Mobile browsers block camera access over plain HTTP. Open this app via <code>https://</code> for mobile camera streaming.";
+      warn.classList.remove("hidden");
+    } else if (!sess.turn_configured) {
+      warn.innerHTML =
+        "<strong>Tip:</strong> Direct peer-to-peer WebRTC works on most shared Wi-Fi networks. If strict firewalls/guest Wi-Fi block video, configure a TURN relay (<code>TURN_URLS</code> env var).";
+      warn.classList.remove("hidden");
+    } else {
+      warn.classList.add("hidden");
+    }
+    setMobileConnBadge("waiting", "Waiting for mobile connection");
+  } catch (err) {
+    showCamError(`Could not start mobile pairing session: ${err.message || err}`);
+    setMobileConnBadge("disconnected", "Pairing failed");
+  }
+}
+
+function disconnectMobileCamera() {
+  if (remoteMobileClient) {
+    remoteMobileClient.disconnect({ notify: true });
+  }
+  stopCamera({ keepMobilePanel: true });
+  setMobileConnBadge("disconnected", "Mobile disconnected");
+  $("btn-mobile-disconnect").disabled = true;
+  $("btn-mobile-retry").disabled = true;
+  $("mobile-qr-img").style.display = "none";
+  $("mobile-qr-placeholder").style.display = "block";
+  $("mobile-pair-code").textContent = "——————";
+  $("mobile-pair-url").value = "";
 }
 
 async function ensureDetectorReady() {
@@ -348,9 +494,13 @@ async function ensureDetectorReady() {
 async function startCamera(overrideDeviceId = null) {
   showCamError("");
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showCamError("Browser camera API unavailable. Use http://127.0.0.1:8000 (localhost) or HTTPS on mobile.");
+    showCamError(
+      "PC webcam API unavailable. Use your mobile phone as a wireless camera instead, or open over localhost / HTTPS.",
+      { offerMobileFallback: true }
+    );
     return;
   }
+  setCameraSourceUI("pc");
   stopCamera();
 
   const chosenId = overrideDeviceId !== null ? overrideDeviceId : $("camera-select").value;
@@ -375,7 +525,7 @@ async function startCamera(overrideDeviceId = null) {
     } else if (err.name === "SecurityError") {
       msg = "Camera blocked in insecure context. Use localhost or HTTPS on mobile.";
     }
-    showCamError(msg);
+    showCamError(msg, { offerMobileFallback: true });
     $("cam-status-text").textContent = "Status: error";
     $("hdr-camera-badge").textContent = "Camera: error";
     $("hdr-camera-badge").className = "badge badge-danger";
@@ -447,7 +597,7 @@ function setTranslatorIdleState(mode) {
   }
 }
 
-function stopCamera() {
+function stopCamera({ keepMobilePanel = false } = {}) {
   cameraRunning = false;
   setTranslating(false);
   if (rafId) {
@@ -457,6 +607,9 @@ function stopCamera() {
   stopBurstCapture();
   recognizer.reset();
 
+  if (!keepMobilePanel && remoteMobileClient) {
+    remoteMobileClient.stopFreezeWatchdog();
+  }
   if (stream) {
     stream.getTracks().forEach((t) => t.stop());
     stream = null;
@@ -481,8 +634,14 @@ function stopCamera() {
 }
 
 function switchCamera() {
+  if (cameraSource === "mobile") {
+    disconnectMobileCamera();
+    setCameraSourceUI("pc");
+    startCamera();
+    return;
+  }
   if (availableDevices.length < 2) {
-    toast("Only one camera detected on this device.");
+    connectMobileCamera();
     return;
   }
   const sel = $("camera-select");
@@ -2182,8 +2341,36 @@ async function init() {
   });
 
   $("btn-cam-start").addEventListener("click", () => startCamera());
-  $("btn-cam-stop").addEventListener("click", stopCamera);
+  $("btn-cam-stop").addEventListener("click", () => {
+    if (cameraSource === "mobile") disconnectMobileCamera();
+    else stopCamera();
+  });
   $("btn-cam-switch").addEventListener("click", switchCamera);
+  $("camera-source-select").addEventListener("change", (e) => {
+    if (e.target.value === "mobile") connectMobileCamera();
+    else {
+      disconnectMobileCamera();
+      setCameraSourceUI("pc");
+    }
+  });
+  $("btn-connect-mobile").addEventListener("click", connectMobileCamera);
+  $("btn-fallback-mobile").addEventListener("click", connectMobileCamera);
+  $("btn-new-qr").addEventListener("click", connectMobileCamera);
+  $("btn-mobile-disconnect").addEventListener("click", disconnectMobileCamera);
+  $("btn-mobile-retry").addEventListener("click", () => {
+    if (remoteMobileClient) remoteMobileClient.retryConnection();
+  });
+  $("btn-switch-to-pc").addEventListener("click", () => {
+    disconnectMobileCamera();
+    setCameraSourceUI("pc");
+    startCamera();
+  });
+  $("btn-copy-mobile-url").addEventListener("click", async () => {
+    const val = $("mobile-pair-url").value;
+    if (!val) return;
+    try { await navigator.clipboard.writeText(val); toast("Copied mobile pairing link."); }
+    catch (_e) { $("mobile-pair-url").select(); document.execCommand("copy"); toast("Copied pairing link."); }
+  });
   $("chk-mirror").addEventListener("change", (e) => {
     userSettings.mirror_preview = e.target.checked;
     $("set-mirror").checked = e.target.checked;
