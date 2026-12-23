@@ -7,8 +7,9 @@
  *  - Releases previous camera track cleanly (clearing `onended` first so
  *    Android/iOS hardware release never triggers a fake disconnect).
  *  - Screen Wake Lock API keeps mobile screen awake while streaming.
- *  - Rolling keep-alive heartbeat + automatic reconnection on Wi-Fi drops
- *    or `online` events, guarded by `stoppedByUser`.
+ *  - Rolling keep-alive heartbeat + automatic reconnection on network drops
+ *    or Wi-Fi <-> 4G/5G handoffs (`online` / `connection.change`), with
+ *    exponential backoff and fresh temporary TURN credential renewal.
  *  - Instant WebSocket signaling with automatic HTTP polling fallback (Vercel).
  */
 
@@ -264,20 +265,35 @@ function cancelAutoReconnect() {
   }
 }
 
+async function refreshIceServers() {
+  if (!sessionId || !mobileToken || unpairedByUser) return;
+  try {
+    const res = await apiJson(
+      `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/ice-servers?token=${encodeURIComponent(mobileToken)}`
+    );
+    if (res.ok && Array.isArray(res.data.ice_servers) && res.data.ice_servers.length > 0) {
+      iceServers = res.data.ice_servers;
+    }
+  } catch (_e) {}
+}
+
 function scheduleAutoReconnect(reason = "connection dropped") {
   if (stoppedByUser || unpairedByUser || !cameraActive || !localStream || switchingCamera) return;
   if (reconnectTimer) return;
   reconnectAttempts += 1;
-  const delayMs = Math.min(6000, 1400 * Math.min(reconnectAttempts, 4));
+  // Exponential backoff: 1s -> 2s -> 4s -> 8s -> 15s cap (+ small jitter)
+  const base = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
+  const delayMs = base + Math.floor(Math.random() * 400);
   setBadges("Reconnecting", "badge-warn", "Paired", `Reconnecting (${reason})…`);
   sendSignal("status", { state: "reconnecting" });
 
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     if (stoppedByUser || unpairedByUser || !cameraActive || !localStream || switchingCamera) return;
-    if (pc && (pc.connectionState === "connected" || pc.connectionState === "connecting")) return;
+    if (isPeerLive()) return;
     try {
-      await startOffer();
+      await refreshIceServers();
+      await startOffer({ iceRestart: true });
     } catch (_err) {
       scheduleAutoReconnect("retry");
     }
@@ -316,7 +332,7 @@ function createPeerConnection() {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
         setBadges("Reconnecting", "badge-danger", "Paired", "Retrying…");
-        showErr("Connection failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
+        showErr("Connection failed across networks — retrying automatically. If direct P2P is blocked, configure a TURN relay on the server.");
         scheduleAutoReconnect("ICE failed");
       }
       return;
@@ -469,16 +485,21 @@ async function ensureLiveLocalTrack() {
   return track || null;
 }
 
-async function startOffer() {
+async function startOffer({ iceRestart = false } = {}) {
   if (stoppedByUser || unpairedByUser || offerInFlight) return;
   offerInFlight = true;
   try {
     const track = await ensureLiveLocalTrack();
     if (!track) return;
+    await refreshIceServers();
     const conn = createPeerConnection();
     activeVideoSender = conn.addTrack(track, localStream);
     await applyAdaptiveVideoParams(activeVideoSender);
-    const offer = await conn.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+    const offer = await conn.createOffer({
+      offerToReceiveVideo: false,
+      offerToReceiveAudio: false,
+      iceRestart: Boolean(iceRestart),
+    });
     await conn.setLocalDescription(offer);
     await sendSignal("offer", conn.localDescription.toJSON());
     setBadges("Connecting", "badge-info", "Paired", "Connecting…");
@@ -674,7 +695,7 @@ async function handleSignal(type, payload) {
     }
   } else if (type === "retry") {
     if (!stoppedByUser && !unpairedByUser && cameraActive) {
-      await startOffer();
+      await startOffer({ iceRestart: Boolean(payload && payload.iceRestart) });
     }
   } else if (type === "stop_stream") {
     stopStreaming({ userInitiated: true, notify: false });
@@ -755,7 +776,7 @@ function init() {
   $("btn-mob-switch").addEventListener("click", switchFacing);
   $("btn-mob-disconnect").addEventListener("click", unpairDevice);
 
-  // Re-acquire Wake Lock & attempt auto-recovery when returning to tab or regaining Wi-Fi
+  // Re-acquire Wake Lock & attempt auto-recovery on tab resume, Wi-Fi <-> 4G/5G handoff, or reconnect
   window.addEventListener("visibilitychange", () => {
     if (document.hidden && cameraActive && !stoppedByUser) {
       sendSignal("status", { state: "reconnecting" });
@@ -769,15 +790,20 @@ function init() {
       }
     }
   });
-  window.addEventListener("online", () => {
+  const onNetworkChange = () => {
     if (cameraActive && !stoppedByUser && !unpairedByUser) {
       if (!ws || ws.readyState !== WebSocket.OPEN) connectSignaling();
-      scheduleAutoReconnect("network restored");
+      reconnectAttempts = 0;
+      scheduleAutoReconnect("network changed");
     }
-  });
+  };
+  window.addEventListener("online", onNetworkChange);
+  if (navigator.connection && typeof navigator.connection.addEventListener === "function") {
+    navigator.connection.addEventListener("change", onNetworkChange);
+  }
   window.addEventListener("offline", () => {
     if (cameraActive && !stoppedByUser) {
-      setBadges("Reconnecting", "badge-warn", "Paired", "Wi-Fi offline — waiting…");
+      setBadges("Reconnecting", "badge-warn", "Paired", "Network offline — waiting…");
     }
   });
   window.addEventListener("pagehide", () => {

@@ -11,6 +11,8 @@
  *  - Supports instant WebSocket signaling + automatic HTTP polling fallback (Vercel).
  */
 
+const PC_SESSION_STORAGE_KEY = "signspeak_remote_pc_session_v1";
+
 const STATE_LABELS = {
   waiting: "Waiting for Mobile",
   paired: "Paired",
@@ -45,6 +47,8 @@ export class RemoteMobileCameraClient {
     this.autoRetryTimer = null;
     this.videoReadyTimer = null;
     this.offerInFlight = false;
+    this.retryAttempts = 0;
+    this.transportType = ""; // "relay" (TURN) | "srflx" (STUN) | "host" (LAN)
     this.lastSeq = 0;
     this.closed = false;
     this.stoppedByUser = false;
@@ -64,6 +68,107 @@ export class RemoteMobileCameraClient {
       }
     };
     window.addEventListener("online", this._onlineHandler);
+    if (navigator.connection && typeof navigator.connection.addEventListener === "function") {
+      navigator.connection.addEventListener("change", this._onlineHandler);
+    }
+  }
+
+  _persistSession(sess) {
+    try {
+      if (sess) sessionStorage.setItem(PC_SESSION_STORAGE_KEY, JSON.stringify(sess));
+      else sessionStorage.removeItem(PC_SESSION_STORAGE_KEY);
+    } catch (_e) {}
+  }
+
+  _loadPersistedSession() {
+    try {
+      const raw = sessionStorage.getItem(PC_SESSION_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async refreshIceServers() {
+    if (!this.session) return;
+    try {
+      const res = await fetch(
+        `/api/remote-camera/sessions/${encodeURIComponent(this.session.session_id)}/ice-servers` +
+        `?token=${encodeURIComponent(this.session.pc_token)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.ice_servers) && data.ice_servers.length > 0) {
+        this.session.ice_servers = data.ice_servers;
+        this.session.turn_configured = Boolean(data.turn_configured);
+        this.session.turn_mode = data.turn_mode || "none";
+      }
+    } catch (_e) {}
+  }
+
+  async resumeSession() {
+    const saved = this._loadPersistedSession();
+    if (!saved || !saved.session_id || !saved.pc_token) return null;
+    try {
+      const res = await fetch(
+        `/api/remote-camera/sessions/${encodeURIComponent(saved.session_id)}/status` +
+        `?role=pc&token=${encodeURIComponent(saved.pc_token)}`
+      );
+      if (!res.ok) {
+        this._persistSession(null);
+        return null;
+      }
+      const st = await res.json();
+      if (!st || st.state === "expired" || st.state === "disconnected") {
+        this._persistSession(null);
+        return null;
+      }
+      this.closed = false;
+      this.stoppedByUser = false;
+      this.session = { ...saved, status: st };
+      this.lastSeq = 0;
+      await this.refreshIceServers();
+      this._startHeartbeat();
+      this._connectSignaling();
+      if (st.mobile_claimed) {
+        this.emitState("reconnecting", STATE_LABELS.reconnecting);
+        await this._sendSignal("retry", { reason: "pc_refresh", iceRestart: true });
+      } else {
+        this.emitState("waiting", STATE_LABELS.waiting);
+      }
+      return this.session;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async detectTransportPath() {
+    if (!this.pc || typeof this.pc.getStats !== "function") return "";
+    try {
+      const stats = await this.pc.getStats();
+      let selected = null;
+      stats.forEach((r) => {
+        if (r.type === "transport" && r.selectedCandidatePairId) {
+          selected = stats.get(r.selectedCandidatePairId) || null;
+        }
+      });
+      if (!selected) {
+        stats.forEach((r) => {
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.nominated) {
+            selected = r;
+          }
+        });
+      }
+      if (selected && selected.localCandidateId) {
+        const local = stats.get(selected.localCandidateId);
+        const remote = selected.remoteCandidateId ? stats.get(selected.remoteCandidateId) : null;
+        const types = [local && local.candidateType, remote && remote.candidateType];
+        if (types.includes("relay")) this.transportType = "relay";
+        else if (types.includes("srflx") || types.includes("prflx")) this.transportType = "srflx";
+        else if (types.includes("host")) this.transportType = "host";
+      }
+    } catch (_e) {}
+    return this.transportType;
   }
 
   async createSession() {
@@ -77,6 +182,9 @@ export class RemoteMobileCameraClient {
       throw new Error(data.detail || "Failed to create mobile pairing session.");
     }
     this.session = data;
+    this._persistSession(data);
+    this.retryAttempts = 0;
+    this.transportType = "";
     this.lastSeq = 0;
     this.emitState("waiting", STATE_LABELS.waiting);
     this._startHeartbeat();
@@ -85,7 +193,13 @@ export class RemoteMobileCameraClient {
   }
 
   emitState(code, label, extra = {}) {
-    this.onState({ code, label: label || STATE_LABELS[code] || code, session: this.session, ...extra });
+    this.onState({
+      code,
+      label: label || STATE_LABELS[code] || code,
+      session: this.session,
+      transportType: this.transportType,
+      ...extra,
+    });
   }
 
   async _sendSignal(type, payload = {}) {
@@ -240,12 +354,15 @@ export class RemoteMobileCameraClient {
 
   _scheduleAutoRetry() {
     if (this.closed || this.stoppedByUser || !this.session || this.autoRetryTimer) return;
+    this.retryAttempts += 1;
+    const base = Math.min(15000, 1000 * Math.pow(2, Math.min(this.retryAttempts - 1, 4)));
+    const jitter = Math.floor(Math.random() * 400);
     this.autoRetryTimer = setTimeout(() => {
       this.autoRetryTimer = null;
       if (this.closed || this.stoppedByUser || !this.session) return;
-      if (this.pc && this.pc.connectionState === "connected") return;
+      if (this._isPeerLive() && this._isVideoReady()) return;
       this.retryConnection();
-    }, 2800);
+    }, base + jitter);
   }
 
   _isVideoReady(videoEl = this.boundVideoEl) {
@@ -279,7 +396,7 @@ export class RemoteMobileCameraClient {
             detail =
               "No video packets received from the phone (ICE: " +
               (this.pc.iceConnectionState || "unknown") +
-              "). Confirm both devices share the same Wi-Fi, allow camera access on the phone, or configure TURN relay if behind a strict firewall.";
+              "). Direct peer-to-peer may be blocked across these networks — configure TURN relay credentials (TURN_URLS / TURN_SHARED_SECRET) on the server for guaranteed cross-network streaming.";
           } else {
             detail = "Video packets are arriving, but the browser has not decoded the first frame yet. Retrying playback…";
           }
@@ -301,14 +418,16 @@ export class RemoteMobileCameraClient {
     this.boundVideoEl = videoEl;
     if (!videoEl) return;
 
-    const markLiveIfReady = () => {
+    const markLiveIfReady = async () => {
       if (this.closed || this.stoppedByUser) return;
       if (this._isVideoReady(videoEl)) {
         this.hasDecodedFrame = true;
+        this.retryAttempts = 0;
         this.noFrameTicks = 0;
         this.stallTicks = 0;
         this._clearVideoReadyTimer();
         if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+        await this.detectTransportPath();
         this.emitState("streaming", STATE_LABELS.streaming, { facing: this.currentFacing });
         this.onVideoReady(videoEl, this.remoteStream, this.currentFacing);
       }
@@ -403,7 +522,7 @@ export class RemoteMobileCameraClient {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
           this.emitState("reconnecting", STATE_LABELS.reconnecting, {
-            error: "WebRTC connection failed — retrying automatically. Confirm both devices share the same Wi-Fi (or configure TURN relay).",
+            error: "WebRTC connection failed across these networks — retrying automatically. For strict NAT/4G/5G firewalls, configure a TURN relay on the server.",
             facing: this.currentFacing,
           });
           this._scheduleAutoRetry();
@@ -442,6 +561,7 @@ export class RemoteMobileCameraClient {
       this.offerInFlight = true;
       try {
         this.stoppedByUser = false;
+        await this.refreshIceServers();
         const conn = this._createPeerConnection();
         await conn.setRemoteDescription(new RTCSessionDescription(payload));
         await this._flushPendingIceCandidates();
@@ -540,7 +660,7 @@ export class RemoteMobileCameraClient {
         if (this.noFrameTicks >= 6) {
           this.noFrameTicks = 0;
           this.emitState("reconnecting", STATE_LABELS.reconnecting, {
-            error: "Waiting for live video frames from mobile phone. Check phone camera permission, shared Wi-Fi, or TURN relay.",
+            error: "Waiting for live video frames from mobile phone. Check phone camera permission and TURN relay configuration if on different networks.",
             facing: this.currentFacing,
           });
           this._scheduleAutoRetry();
@@ -572,8 +692,9 @@ export class RemoteMobileCameraClient {
   async retryConnection() {
     if (!this.session) return this.createSession();
     this.stoppedByUser = false;
-    this.emitState("reconnecting", "Reconnecting");
-    await this._sendSignal("retry", {});
+    await this.refreshIceServers();
+    this.emitState("reconnecting", STATE_LABELS.reconnecting);
+    await this._sendSignal("retry", { iceRestart: true });
   }
 
   _teardownMedia() {
@@ -608,6 +729,7 @@ export class RemoteMobileCameraClient {
     const oldWs = this.ws;
     this.ws = null;
     this.session = null;
+    this._persistSession(null);
 
     if (notify && old) {
       if (oldWs && oldWs.readyState === WebSocket.OPEN) {

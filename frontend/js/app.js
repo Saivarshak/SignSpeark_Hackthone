@@ -370,7 +370,7 @@ function setCameraSourceUI(src) {
 async function ensureRemoteClient() {
   if (remoteMobileClient) return remoteMobileClient;
   remoteMobileClient = new RemoteMobileCameraClient({
-    onState: ({ code, label, error, facing }) => {
+    onState: ({ code, label, error, facing, transportType }) => {
       setMobileConnBadge(code, label);
       const vEl = $("webcam-video");
       if (facing === "user" || facing === "environment") {
@@ -396,10 +396,14 @@ async function ensureRemoteClient() {
         $("cam-status-text").textContent = "Status: connecting live mobile video…";
         if ($("cam-placeholder-text")) $("cam-placeholder-text").innerHTML = "Connecting live mobile video stream…";
       } else if (code === "streaming") {
+        const pathLabel =
+          transportType === "relay" ? " · TURN relay" :
+          transportType === "srflx" ? " · STUN P2P" :
+          transportType === "host" ? " · Direct P2P" : "";
         $("hdr-camera-badge").textContent = "Camera: live";
         $("hdr-camera-badge").className = "badge badge-success";
-        $("cam-status-text").textContent = `Status: live (${facing === "user" ? "front" : "rear"} mobile camera)`;
-        $("overlay-state-chip").textContent = facing === "user" ? "Live (Front)" : "Live (Rear)";
+        $("cam-status-text").textContent = `Status: live (${facing === "user" ? "front" : "rear"} mobile camera${pathLabel})`;
+        $("overlay-state-chip").textContent = (facing === "user" ? "Live (Front)" : "Live (Rear)") + (transportType === "relay" ? " · Relay" : "");
         if (vEl && vEl.srcObject && vEl.paused) {
           vEl.play().catch(() => {});
         }
@@ -546,11 +550,11 @@ async function connectMobileCamera() {
     }
     if (sess.vercel_serverless && !sess.shared_store_enabled) {
       warnings.push(
-        "<strong>Serverless note:</strong> Running on Vercel without shared Redis storage — if pairing across devices shows expired/disconnected, set <code>UPSTASH_REDIS_REST_URL</code> and <code>UPSTASH_REDIS_REST_TOKEN</code> in Vercel Environment Variables."
+        "<strong>Serverless note:</strong> Running on Vercel without shared Redis storage — set <code>UPSTASH_REDIS_REST_URL</code> and <code>UPSTASH_REDIS_REST_TOKEN</code> in Vercel Environment Variables."
       );
     } else if (!sess.turn_configured) {
       warnings.push(
-        "<strong>Network tip:</strong> Direct WebRTC works on most shared Wi-Fi networks. For strict firewalls/cellular, configure <code>TURN_URLS</code>."
+        "<strong>Cross-network note:</strong> Direct STUN P2P works on many networks, but different ISPs, office Wi-Fi, or 4G/5G NATs may block direct video. Configure <code>TURN_URLS</code> + <code>TURN_SHARED_SECRET</code> (or <code>TURN_CREDENTIAL_API_URL</code>) on the server for reliable relay fallback."
       );
     }
     if (warnings.length > 0) {
@@ -2690,6 +2694,22 @@ async function init() {
   await loadDynamicModelStatus();
   await loadPracticeProgress();
   updateRecorderUI();
+
+  // Resume an active paired mobile camera session automatically after PC browser refresh
+  const rc = await ensureRemoteClient();
+  const resumed = await rc.resumeSession();
+  if (resumed) {
+    setCameraSourceUI("mobile");
+    $("mobile-pair-code").textContent = resumed.pairing_code || "—";
+    $("mobile-pair-url").value = resumed.mobile_url || "";
+    if (resumed.qr_svg_data_url) {
+      $("mobile-qr-img").src = resumed.qr_svg_data_url;
+      $("mobile-qr-img").style.display = "block";
+      $("mobile-qr-placeholder").style.display = "none";
+    }
+    $("btn-mobile-disconnect").disabled = false;
+    $("btn-mobile-retry").disabled = false;
+  }
 }
 
 document.addEventListener("DOMContentLoaded", init);

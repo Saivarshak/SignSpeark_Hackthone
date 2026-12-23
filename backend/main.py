@@ -128,7 +128,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "hand_landmarker_asset_present": cfg.hand_landmarker_task_path.exists(),
             "remote_camera": {
                 "shared_store_enabled": remote_cam.shared_store_enabled,
-                "turn_configured": bool(cfg.turn_urls.strip()),
+                "turn_configured": cfg.turn_configured,
+                "turn_mode": cfg.turn_mode,
+                "cross_network_ready": bool(remote_cam.shared_store_enabled and cfg.turn_configured),
                 "vercel_serverless": cfg.is_vercel,
                 "code_ttl_seconds": remote_cam.code_ttl_seconds,
                 "session_ttl_seconds": remote_cam.ttl_seconds,
@@ -620,8 +622,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "code_expires_at": sess.code_expires_at,
             "expires_at": sess.expires_at,
             "ttl_seconds": remote_cam.ttl_seconds,
-            "ice_servers": cfg.ice_servers,
-            "turn_configured": bool(cfg.turn_urls.strip()),
+            "ice_servers": cfg.build_ice_servers(sess.session_id),
+            "turn_configured": cfg.turn_configured,
+            "turn_mode": cfg.turn_mode,
             "shared_store_enabled": remote_cam.shared_store_enabled,
             "is_loopback_url": is_loopback,
             "insecure_http": insecure_http,
@@ -658,8 +661,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "session_id": sess.session_id,
             "pairing_code": sess.pairing_code,
             "mobile_token": sess.mobile_token,
-            "ice_servers": cfg.ice_servers,
+            "ice_servers": cfg.build_ice_servers(sess.session_id),
+            "turn_configured": cfg.turn_configured,
+            "turn_mode": cfg.turn_mode,
             "status": sess.to_public_status("mobile"),
+        }
+
+    @app.get("/api/remote-camera/sessions/{session_id}/ice-servers", tags=["Remote Camera"])
+    def get_remote_camera_ice_servers(session_id: str, token: str = Query(...)):
+        """Issue fresh STUN + temporary authenticated TURN ICE servers for an active session."""
+        try:
+            sess = remote_cam.get_session(session_id)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
+        if sess is None or sess.is_expired:
+            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
+        if remote_cam.verify_any_token(sess, token) is None:
+            raise HTTPException(status_code=403, detail="Invalid session token.")
+        return {
+            "ice_servers": cfg.build_ice_servers(sess.session_id),
+            "turn_configured": cfg.turn_configured,
+            "turn_mode": cfg.turn_mode,
+            "ttl_seconds": cfg.turn_ttl_sec if cfg.turn_mode == "ephemeral_secret" else None,
         }
 
     @app.post("/api/remote-camera/sessions/{session_id}/claim", tags=["Remote Camera"])
@@ -672,7 +695,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {
                 "ok": True,
                 "status": st,
-                "ice_servers": cfg.ice_servers,
+                "ice_servers": cfg.build_ice_servers(sess.session_id),
+                "turn_configured": cfg.turn_configured,
+                "turn_mode": cfg.turn_mode,
                 "shared_store_enabled": remote_cam.shared_store_enabled,
                 "vercel_serverless": cfg.is_vercel,
             }

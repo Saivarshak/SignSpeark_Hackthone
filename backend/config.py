@@ -132,13 +132,19 @@ class Settings:
     # Optional CORS origins (comma-separated)
     cors_origins: str = field(default_factory=lambda: os.getenv("CORS_ORIGINS", ""))
 
-    # Wireless Mobile Camera (WebRTC signaling + optional TURN relay + optional Upstash Redis)
+    # Wireless Mobile Camera (WebRTC signaling + STUN/TURN relay + Upstash Redis)
+    # Supports ANY network (different Wi-Fi, Ethernet, 4G/5G, different ISPs).
     public_app_url: str = field(default_factory=lambda: os.getenv("PUBLIC_APP_URL", "").strip().rstrip("/"))
     remote_code_ttl_sec: int = field(default_factory=lambda: max(120, _env_int("REMOTE_CODE_TTL_SEC", 900)))
     remote_session_ttl_sec: int = field(default_factory=lambda: max(300, _env_int("REMOTE_SESSION_TTL_SEC", 86400)))
     turn_urls: str = field(default_factory=lambda: os.getenv("TURN_URLS", ""))
     turn_username: str = field(default_factory=lambda: os.getenv("TURN_USERNAME", ""))
     turn_credential: str = field(default_factory=lambda: os.getenv("TURN_CREDENTIAL", ""))
+    # Ephemeral HMAC-SHA1 TURN credentials (coturn `use-auth-secret` standard — recommended!)
+    turn_shared_secret: str = field(default_factory=lambda: os.getenv("TURN_SHARED_SECRET", "").strip())
+    turn_ttl_sec: int = field(default_factory=lambda: max(300, _env_int("TURN_TTL_SEC", 3600)))
+    # Optional dynamic TURN credential REST endpoint (e.g. Metered.ca server-side API URL)
+    turn_credential_api_url: str = field(default_factory=lambda: os.getenv("TURN_CREDENTIAL_API_URL", "").strip())
     upstash_redis_rest_url: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/"))
     upstash_redis_rest_token: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip())
 
@@ -147,20 +153,85 @@ class Settings:
         return _is_vercel_runtime()
 
     @property
-    def ice_servers(self) -> list[dict[str, Any]]:
-        servers: list[dict[str, Any]] = [
-            {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
-        ]
+    def turn_mode(self) -> str:
+        if self.turn_credential_api_url:
+            return "credential_api"
+        if self.turn_urls.strip() and self.turn_shared_secret:
+            return "ephemeral_secret"
         if self.turn_urls.strip():
-            entry: dict[str, Any] = {
-                "urls": [u.strip() for u in self.turn_urls.split(",") if u.strip()],
-            }
-            if self.turn_username.strip():
-                entry["username"] = self.turn_username.strip()
-            if self.turn_credential.strip():
-                entry["credential"] = self.turn_credential.strip()
-            servers.append(entry)
+            return "static"
+        return "none"
+
+    @property
+    def turn_configured(self) -> bool:
+        return self.turn_mode != "none"
+
+    def build_ice_servers(self, session_id: str = "anon") -> list[dict[str, Any]]:
+        """Build STUN + optional authenticated/temporary TURN ICE server list.
+        Never exposes TURN_SHARED_SECRET or TURN_CREDENTIAL_API_URL to browsers."""
+        import base64
+        import hashlib
+        import hmac
+        import json
+        import time
+        import urllib.request
+
+        servers: list[dict[str, Any]] = [
+            {
+                "urls": [
+                    "stun:stun.l.google.com:19302",
+                    "stun:stun1.l.google.com:19302",
+                    "stun:stun.cloudflare.com:3478",
+                ]
+            },
+        ]
+
+        # 1. Server-side dynamic TURN credential API (e.g. Metered.ca / Cloudflare)
+        if self.turn_credential_api_url:
+            try:
+                req = urllib.request.Request(self.turn_credential_api_url, method="GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                fetched = payload if isinstance(payload, list) else payload.get("iceServers") or []
+                for item in fetched:
+                    if isinstance(item, dict) and item.get("urls"):
+                        servers.append(item)
+                if len(servers) > 1:
+                    return servers
+            except Exception:
+                # Fall through cleanly to TURN_URLS / STUN if remote API glitches
+                pass
+
+        urls = [u.strip() for u in self.turn_urls.split(",") if u.strip()]
+        if not urls:
+            return servers
+
+        # 2. Ephemeral HMAC-SHA1 TURN credentials (coturn `use-auth-secret` RFC format)
+        if self.turn_shared_secret:
+            safe_sid = "".join(ch for ch in session_id if ch.isalnum() or ch in "-_")[:24] or "peer"
+            expiry = int(time.time()) + self.turn_ttl_sec
+            username = f"{expiry}:{safe_sid}"
+            digest = hmac.new(
+                self.turn_shared_secret.encode("utf-8"),
+                username.encode("utf-8"),
+                hashlib.sha1,
+            ).digest()
+            credential = base64.b64encode(digest).decode("ascii")
+            servers.append({"urls": urls, "username": username, "credential": credential})
+            return servers
+
+        # 3. Static TURN credentials (fallback)
+        entry: dict[str, Any] = {"urls": urls}
+        if self.turn_username.strip():
+            entry["username"] = self.turn_username.strip()
+        if self.turn_credential.strip():
+            entry["credential"] = self.turn_credential.strip()
+        servers.append(entry)
         return servers
+
+    @property
+    def ice_servers(self) -> list[dict[str, Any]]:
+        return self.build_ice_servers("default")
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).resolve()

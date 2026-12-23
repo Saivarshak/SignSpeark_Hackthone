@@ -932,3 +932,65 @@ def test_mobile_camera_independent_of_model_and_reconnect_switch_flow(tmp_path):
     # Explicit unpair deletes session cleanly
     assert client.delete(f"/api/remote-camera/sessions/{sid}?token={pc_tok}").status_code == 200
     assert client.get(f"/api/remote-camera/sessions/{sid}/status?role=pc&token={pc_tok}").json()["state"] == "expired"
+
+
+def test_cross_network_ephemeral_turn_and_ice_servers_auth(tmp_path):
+    """Verify HMAC-SHA1 ephemeral TURN credentials, session auth, and zero secret leakage."""
+    import base64
+    import hashlib
+    import hmac
+    import time
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.main import create_app
+
+    secret = "super-secret-coturn-hmac-key-never-leak"
+    cfg = Settings(
+        data_dir=tmp_path / "data_turn",
+        models_dir=tmp_path / "models_turn",
+        turn_urls="turn:turn.example.com:3478,turns:turn.example.com:5349?transport=tcp",
+        turn_shared_secret=secret,
+        turn_ttl_sec=1800,
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 1. Health reports ephemeral_secret mode with ZERO secret leaked
+    h = client.get("/api/health")
+    assert h.status_code == 200
+    rc = h.json()["remote_camera"]
+    assert rc["turn_configured"] is True
+    assert rc["turn_mode"] == "ephemeral_secret"
+    assert secret not in h.text
+
+    # 2. Session creation returns valid temporary RFC/coturn HMAC-SHA1 credential
+    s = client.post("/api/remote-camera/sessions")
+    assert s.status_code == 201
+    assert secret not in s.text
+    sj = s.json()
+    sid, pc_tok, mob_tok = sj["session_id"], sj["pc_token"], sj["mobile_token"]
+    turn_entries = [e for e in sj["ice_servers"] if any("turn:" in u or "turns:" in u for u in e["urls"])]
+    assert len(turn_entries) == 1
+    username = turn_entries[0]["username"]
+    credential = turn_entries[0]["credential"]
+    expiry_str = username.split(":", 1)[0]
+    assert int(expiry_str) > int(time.time()) + 1500
+    expected_cred = base64.b64encode(hmac.new(secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
+    assert credential == expected_cred
+
+    # 3. /ice-servers enforces token auth and supports refresh for both PC and mobile
+    assert client.get(f"/api/remote-camera/sessions/{sid}/ice-servers?token=wrongtoken123").status_code == 403
+    r_pc = client.get(f"/api/remote-camera/sessions/{sid}/ice-servers?token={pc_tok}")
+    assert r_pc.status_code == 200 and r_pc.json()["turn_mode"] == "ephemeral_secret" and secret not in r_pc.text
+    r_mob = client.get(f"/api/remote-camera/sessions/{sid}/ice-servers?token={mob_tok}")
+    assert r_mob.status_code == 200
+
+    # 4. Retry with iceRestart flag works for PC refresh / Wi-Fi <-> 4G/5G handoff
+    ret = client.post(
+        f"/api/remote-camera/sessions/{sid}/signal",
+        json={"role": "pc", "token": pc_tok, "type": "retry", "payload": {"reason": "pc_refresh", "iceRestart": True}},
+    )
+    assert ret.status_code == 200
+    ev = client.get(f"/api/remote-camera/sessions/{sid}/signal?role=mobile&token={mob_tok}&after=0").json()
+    assert ev["events"][0]["type"] == "retry"
+    assert ev["events"][0]["payload"]["iceRestart"] is True
