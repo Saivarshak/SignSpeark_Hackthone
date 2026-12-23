@@ -419,38 +419,73 @@ async function connectMobileCamera() {
   stopCamera({ keepMobilePanel: true });
   setCameraSourceUI("mobile");
   setMobileConnBadge("waiting", "Generating QR…");
+  const qrImg = $("mobile-qr-img");
+  const qrPh = $("mobile-qr-placeholder");
+  qrImg.style.display = "none";
+  qrPh.textContent = "Generating QR code…";
+  qrPh.style.display = "block";
+  $("mobile-pair-code").textContent = "…";
+  $("mobile-pair-url").value = "";
 
   const client = await ensureRemoteClient();
   try {
     const sess = await client.createSession();
     $("mobile-pair-code").textContent = sess.pairing_code || "—";
     $("mobile-pair-url").value = sess.mobile_url || "";
-    const qrImg = $("mobile-qr-img");
-    qrImg.src = sess.qr_svg_url;
-    qrImg.style.display = "block";
-    $("mobile-qr-placeholder").style.display = "none";
+
+    qrImg.onerror = () => {
+      qrImg.style.display = "none";
+      qrPh.textContent = "QR unavailable — copy link or enter code at /mobile";
+      qrPh.style.display = "block";
+    };
+    if (sess.qr_svg_data_url) {
+      qrImg.src = sess.qr_svg_data_url;
+      qrImg.style.display = "block";
+      qrPh.style.display = "none";
+    } else if (sess.qr_svg_url && !sess.qr_error) {
+      qrImg.src = sess.qr_svg_url;
+      qrImg.style.display = "block";
+      qrPh.style.display = "none";
+    } else {
+      qrImg.style.display = "none";
+      qrPh.textContent = sess.qr_error || "QR unavailable — copy link or enter code at /mobile";
+      qrPh.style.display = "block";
+    }
+
     $("btn-mobile-disconnect").disabled = false;
     $("btn-mobile-retry").disabled = false;
 
     const warn = $("mobile-url-warn");
+    const warnings = [];
     if (sess.is_loopback_url) {
-      warn.innerHTML =
-        "<strong>Notice:</strong> You opened SignSpeak on <code>127.0.0.1 / localhost</code>, which your phone cannot reach directly. " +
-        "Open the deployed <strong>HTTPS</strong> URL (e.g., your Vercel app) to scan with your phone over Wi-Fi.";
-      warn.classList.remove("hidden");
+      warnings.push(
+        "<strong>Localhost URL:</strong> Open your deployed <strong>HTTPS</strong> URL (e.g., Vercel) so your phone can reach the pairing link."
+      );
     } else if (sess.insecure_http) {
-      warn.innerHTML =
-        "<strong>HTTPS required:</strong> Mobile browsers block camera access over plain HTTP. Open this app via <code>https://</code> for mobile camera streaming.";
-      warn.classList.remove("hidden");
+      warnings.push(
+        "<strong>HTTPS required:</strong> Mobile browsers block camera access over plain HTTP. Open this app via <code>https://</code>."
+      );
+    }
+    if (sess.vercel_serverless && !sess.shared_store_enabled) {
+      warnings.push(
+        "<strong>Serverless note:</strong> Running on Vercel without shared Redis storage — if pairing across devices shows expired/disconnected, set <code>UPSTASH_REDIS_REST_URL</code> and <code>UPSTASH_REDIS_REST_TOKEN</code> in Vercel Environment Variables."
+      );
     } else if (!sess.turn_configured) {
-      warn.innerHTML =
-        "<strong>Tip:</strong> Direct peer-to-peer WebRTC works on most shared Wi-Fi networks. If strict firewalls/guest Wi-Fi block video, configure a TURN relay (<code>TURN_URLS</code> env var).";
+      warnings.push(
+        "<strong>Network tip:</strong> Direct WebRTC works on most shared Wi-Fi networks. For strict firewalls/cellular, configure <code>TURN_URLS</code>."
+      );
+    }
+    if (warnings.length > 0) {
+      warn.innerHTML = warnings.join(" ");
       warn.classList.remove("hidden");
     } else {
       warn.classList.add("hidden");
     }
     setMobileConnBadge("waiting", "Waiting for mobile connection");
   } catch (err) {
+    qrImg.style.display = "none";
+    qrPh.textContent = "Failed to generate QR — click New QR Code";
+    qrPh.style.display = "block";
     showCamError(`Could not start mobile pairing session: ${err.message || err}`);
     setMobileConnBadge("disconnected", "Pairing failed");
   }

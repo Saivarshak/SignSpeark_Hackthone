@@ -132,11 +132,14 @@ class Settings:
     # Optional CORS origins (comma-separated)
     cors_origins: str = field(default_factory=lambda: os.getenv("CORS_ORIGINS", ""))
 
-    # Wireless Mobile Camera (WebRTC signaling + optional TURN relay)
+    # Wireless Mobile Camera (WebRTC signaling + optional TURN relay + optional Upstash Redis)
+    public_app_url: str = field(default_factory=lambda: os.getenv("PUBLIC_APP_URL", "").strip().rstrip("/"))
     remote_session_ttl_sec: int = field(default_factory=lambda: max(60, _env_int("REMOTE_SESSION_TTL_SEC", 900)))
     turn_urls: str = field(default_factory=lambda: os.getenv("TURN_URLS", ""))
     turn_username: str = field(default_factory=lambda: os.getenv("TURN_USERNAME", ""))
     turn_credential: str = field(default_factory=lambda: os.getenv("TURN_CREDENTIAL", ""))
+    upstash_redis_rest_url: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/"))
+    upstash_redis_rest_token: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip())
 
     @property
     def ice_servers(self) -> list[dict[str, Any]]:

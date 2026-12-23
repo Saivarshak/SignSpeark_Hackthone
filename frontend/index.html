@@ -154,32 +154,32 @@
               </div>
 
               <!-- Wireless Mobile Camera Pairing Panel -->
-              <div id="mobile-pair-panel" class="hidden" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:12px;padding:0.85rem;margin-bottom:0.75rem;">
-                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.65rem;">
-                  <div>
+              <div id="mobile-pair-panel" class="hidden" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:12px;padding:0.85rem;margin-bottom:0.75rem;overflow:hidden;">
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:0.5rem;margin-bottom:0.65rem;">
+                  <div style="min-width:0;flex:1 1 200px;">
                     <strong style="font-size:0.9rem;">Wireless Mobile Camera (WebRTC)</strong>
                     <div style="font-size:0.76rem;color:var(--text-muted);">Scan with your phone on the same Wi-Fi — no USB cable or extra app required.</div>
                   </div>
-                  <span id="mobile-conn-badge" class="badge badge-neutral">Waiting for mobile connection</span>
+                  <span id="mobile-conn-badge" class="badge badge-neutral" style="max-width:100%;white-space:normal;text-align:center;">Waiting for mobile connection</span>
                 </div>
-                <div id="mobile-url-warn" class="alert alert-warn hidden" style="font-size:0.78rem;margin-bottom:0.65rem;"></div>
-                <div style="display:flex;flex-wrap:wrap;gap:0.9rem;align-items:center;">
+                <div id="mobile-url-warn" class="alert alert-warn hidden" style="font-size:0.78rem;margin-bottom:0.65rem;word-break:break-word;"></div>
+                <div style="display:flex;flex-wrap:wrap;gap:0.85rem;align-items:flex-start;">
                   <div style="background:#fff;border:1px solid var(--border);border-radius:10px;padding:0.45rem;width:148px;height:148px;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                    <img id="mobile-qr-img" alt="QR code to pair mobile phone camera" style="width:134px;height:134px;display:none;">
-                    <span id="mobile-qr-placeholder" style="font-size:0.74rem;color:var(--text-muted);text-align:center;">Click Connect Mobile Camera to generate QR</span>
+                    <img id="mobile-qr-img" alt="QR code to pair mobile phone camera" style="width:134px;height:134px;display:none;object-fit:contain;">
+                    <span id="mobile-qr-placeholder" style="font-size:0.74rem;color:var(--text-muted);text-align:center;padding:0.25rem;">Click Connect Mobile Camera to generate QR</span>
                   </div>
-                  <div style="flex:1;min-width:210px;">
+                  <div style="flex:1 1 220px;min-width:0;">
                     <div style="font-size:0.74rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;font-weight:700;">Pairing Code</div>
-                    <div id="mobile-pair-code" style="font-family:monospace;font-size:1.55rem;font-weight:800;letter-spacing:0.16em;color:var(--indigo);margin:0.15rem 0 0.4rem;">——————</div>
-                    <div style="display:flex;gap:0.4rem;align-items:center;margin-bottom:0.55rem;">
-                      <input type="text" id="mobile-pair-url" readonly placeholder="Pairing URL will appear here" style="flex:1;padding:0.32rem 0.5rem;border:1px solid var(--border-strong);border-radius:8px;font-size:0.74rem;background:#fff;">
-                      <button type="button" id="btn-copy-mobile-url" class="btn btn-sm">Copy</button>
+                    <div id="mobile-pair-code" style="font-family:monospace;font-size:1.5rem;font-weight:800;letter-spacing:0.15em;color:var(--indigo);margin:0.15rem 0 0.4rem;">——————</div>
+                    <div style="display:flex;gap:0.4rem;align-items:center;margin-bottom:0.55rem;min-width:0;">
+                      <input type="text" id="mobile-pair-url" readonly placeholder="Pairing URL will appear here" style="flex:1;min-width:0;padding:0.32rem 0.5rem;border:1px solid var(--border-strong);border-radius:8px;font-size:0.74rem;background:#fff;">
+                      <button type="button" id="btn-copy-mobile-url" class="btn btn-sm" style="flex-shrink:0;">Copy</button>
                     </div>
-                    <div class="btn-group">
-                      <button type="button" id="btn-new-qr" class="btn btn-primary btn-sm">Generate New QR Code</button>
-                      <button type="button" id="btn-mobile-retry" class="btn btn-sm" disabled>Retry Connection</button>
-                      <button type="button" id="btn-mobile-disconnect" class="btn btn-danger btn-sm" disabled>Disconnect Mobile Camera</button>
-                      <button type="button" id="btn-switch-to-pc" class="btn btn-sm">Switch to PC Webcam</button>
+                    <div class="btn-group" style="gap:0.4rem;">
+                      <button type="button" id="btn-new-qr" class="btn btn-primary btn-sm">New QR Code</button>
+                      <button type="button" id="btn-mobile-retry" class="btn btn-sm" disabled>Retry</button>
+                      <button type="button" id="btn-mobile-disconnect" class="btn btn-danger btn-sm" disabled>Disconnect</button>
+                      <button type="button" id="btn-switch-to-pc" class="btn btn-sm">PC Webcam</button>
                     </div>
                   </div>
                 </div>

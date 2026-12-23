@@ -48,7 +48,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     repo = DatasetRepository(cfg.db_path)
     models = ModelManager(cfg, repo)
     dynamic_models = DynamicModelManager(cfg, repo)
-    remote_cam = RemoteCameraManager(ttl_seconds=cfg.remote_session_ttl_sec)
+    remote_cam = RemoteCameraManager(
+        ttl_seconds=cfg.remote_session_ttl_sec,
+        redis_rest_url=cfg.upstash_redis_rest_url,
+        redis_rest_token=cfg.upstash_redis_rest_token,
+    )
 
     app = FastAPI(
         title="SignSpeak — ASL Hand-Sign to Text API",
@@ -543,14 +547,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Wireless Mobile Camera (WebRTC Pairing, QR SVG & Signaling)
     # ------------------------------------------------------------------
     def _build_mobile_pairing_url(request: Request, session_id: str, mobile_token: str) -> tuple[str, bool]:
-        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        scheme = fwd_proto if fwd_proto in ("http", "https") else request.url.scheme
-        host = fwd_host or request.headers.get("host") or f"{cfg.host}:{cfg.port}"
+        if cfg.public_app_url:
+            base = cfg.public_app_url
+            scheme = "https" if base.startswith("https://") else "http"
+            host = base.split("://", 1)[-1].split("/", 1)[0]
+        else:
+            fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+            fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            scheme = fwd_proto if fwd_proto in ("http", "https") else request.url.scheme
+            host = fwd_host or request.headers.get("host") or f"{cfg.host}:{cfg.port}"
+            base = f"{scheme}://{host}"
         is_localhost = host.startswith("127.0.0.1") or host.startswith("localhost")
         insecure_warning = scheme != "https" and not is_localhost
-        url = f"{scheme}://{host}/mobile?session={session_id}&token={mobile_token}"
+        url = f"{base}/mobile?session={session_id}&token={mobile_token}"
         return url, insecure_warning
+
+    def _render_qr_svg_bytes(url: str) -> bytes:
+        import io
+        import segno
+
+        buf = io.BytesIO()
+        segno.make(url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#0f172a", light="#ffffff")
+        return buf.getvalue()
 
     @app.get("/mobile", include_in_schema=False)
     def serve_mobile_camera_page():
@@ -561,21 +579,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/remote-camera/sessions", status_code=201, tags=["Remote Camera"])
     def create_remote_camera_session(request: Request):
+        import base64
+
         sess = remote_cam.create_session()
         mobile_url, insecure_http = _build_mobile_pairing_url(request, sess.session_id, sess.mobile_token)
-        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").lower()
+        host = mobile_url.split("://", 1)[-1].split("/", 1)[0].lower()
         is_loopback = host.startswith("127.0.0.1") or host.startswith("localhost")
+
+        qr_data_url = None
+        qr_error = None
+        try:
+            svg_bytes = _render_qr_svg_bytes(mobile_url)
+            qr_data_url = "data:image/svg+xml;base64," + base64.b64encode(svg_bytes).decode("ascii")
+        except Exception as exc:
+            qr_error = f"QR rendering failed: {exc}"
+
         return {
             "session_id": sess.session_id,
             "pairing_code": sess.pairing_code,
             "pc_token": sess.pc_token,
             "mobile_token": sess.mobile_token,
             "mobile_url": mobile_url,
+            "qr_svg_data_url": qr_data_url,
+            "qr_error": qr_error,
             "qr_svg_url": f"/api/remote-camera/sessions/{sess.session_id}/qr.svg?token={sess.mobile_token}",
             "expires_at": sess.expires_at,
             "ttl_seconds": remote_cam.ttl_seconds,
             "ice_servers": cfg.ice_servers,
             "turn_configured": bool(cfg.turn_urls.strip()),
+            "shared_store_enabled": remote_cam.shared_store_enabled,
             "is_loopback_url": is_loopback,
             "insecure_http": insecure_http,
             "vercel_serverless": bool(cfg.data_dir.as_posix().startswith("/tmp/")),
@@ -584,18 +616,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/remote-camera/sessions/{session_id}/qr.svg", tags=["Remote Camera"])
     def get_remote_camera_qr_svg(request: Request, session_id: str, token: str = Query(...)):
-        import io
-        import segno
-
         sess = remote_cam.get_session(session_id)
         if sess is None:
             raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         if not remote_cam.verify_token(sess, "mobile", token):
             raise HTTPException(status_code=403, detail="Invalid pairing token.")
         mobile_url, _ = _build_mobile_pairing_url(request, sess.session_id, sess.mobile_token)
-        buf = io.BytesIO()
-        segno.make(mobile_url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#0f172a", light="#ffffff")
-        return Response(content=buf.getvalue(), media_type="image/svg+xml; charset=utf-8")
+        try:
+            svg_bytes = _render_qr_svg_bytes(mobile_url)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"QR generation failed: {exc}") from exc
+        return Response(content=svg_bytes, media_type="image/svg+xml; charset=utf-8")
 
     @app.get("/api/remote-camera/sessions/by-code/{code}", tags=["Remote Camera"])
     def lookup_remote_camera_by_code(code: str):
