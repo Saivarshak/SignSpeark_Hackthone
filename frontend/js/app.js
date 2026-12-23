@@ -341,7 +341,10 @@ function setMobileConnBadge(code, label) {
     paired: "badge-indigo",
     permission_required: "badge-warn",
     streaming: "badge-success",
+    switching_camera: "badge-info",
+    reconnecting: "badge-warn",
     interrupted: "badge-warn",
+    stopped_by_user: "badge-neutral",
     disconnected: "badge-neutral",
     expired: "badge-danger",
   };
@@ -359,43 +362,70 @@ function setCameraSourceUI(src) {
 async function ensureRemoteClient() {
   if (remoteMobileClient) return remoteMobileClient;
   remoteMobileClient = new RemoteMobileCameraClient({
-    onState: ({ code, label, error }) => {
+    onState: ({ code, label, error, facing }) => {
       setMobileConnBadge(code, label);
       if (code === "streaming") {
-        $("hdr-camera-badge").textContent = "Camera: mobile live";
+        $("hdr-camera-badge").textContent = "Camera: connected";
         $("hdr-camera-badge").className = "badge badge-success";
-        $("cam-status-text").textContent = "Status: receiving mobile video";
-        $("overlay-state-chip").textContent = "Mobile Live";
+        $("cam-status-text").textContent = `Status: connected (${facing === "user" ? "front" : "rear"} mobile camera)`;
+        $("overlay-state-chip").textContent = facing === "user" ? "Mobile Front" : "Mobile Live";
+        // Mirror preview naturally for front camera; unmirrored for rear camera!
+        if (facing === "user" || facing === "environment") {
+          $("webcam-video").classList.toggle("mirrored", facing === "user");
+          $("chk-mirror").checked = facing === "user";
+        }
         showCamError("");
-      } else if (code === "interrupted") {
-        $("hdr-camera-badge").textContent = "Camera: interrupted";
+      } else if (code === "switching_camera") {
+        $("hdr-camera-badge").textContent = "Camera: switching";
+        $("hdr-camera-badge").className = "badge badge-info";
+        $("overlay-state-chip").textContent = "Switching Camera";
+      } else if (code === "reconnecting" || code === "interrupted") {
+        $("hdr-camera-badge").textContent = "Camera: reconnecting";
         $("hdr-camera-badge").className = "badge badge-warn";
+        $("overlay-state-chip").textContent = "Reconnecting";
         if (error) showCamError(error);
+      } else if (code === "stopped_by_user") {
+        $("hdr-camera-badge").textContent = "Camera: stopped";
+        $("hdr-camera-badge").className = "badge badge-neutral";
+        $("overlay-state-chip").textContent = "Stopped by User";
       } else if (code === "disconnected" || code === "expired") {
-        $("hdr-camera-badge").textContent = "Camera: off";
+        $("hdr-camera-badge").textContent = "Camera: disconnected";
         $("hdr-camera-badge").className = "badge badge-neutral";
       }
-      if ($("btn-mobile-retry")) $("btn-mobile-retry").disabled = !["paired", "interrupted", "disconnected"].includes(code);
-      if ($("btn-mobile-disconnect")) $("btn-mobile-disconnect").disabled = code === "disconnected" || code === "expired";
+      if ($("btn-mobile-retry")) {
+        $("btn-mobile-retry").disabled = !["paired", "reconnecting", "interrupted", "stopped_by_user", "disconnected"].includes(code);
+      }
+      if ($("btn-mobile-stop")) {
+        $("btn-mobile-stop").disabled = !["streaming", "switching_camera", "reconnecting"].includes(code);
+      }
+      if ($("btn-mobile-disconnect")) {
+        $("btn-mobile-disconnect").disabled = code === "disconnected" || code === "expired";
+      }
     },
     onStream: async (remoteStream) => {
       // Feed the incoming mobile WebRTC video DIRECTLY into the existing MediaPipe + ASL pipeline!
       const video = $("webcam-video");
+      const alreadySame = cameraRunning && video.srcObject === remoteStream;
       stream = remoteStream;
-      video.srcObject = remoteStream;
+      if (video.srcObject !== remoteStream) {
+        video.srcObject = remoteStream;
+      }
       await video.play().catch(() => {});
       video.classList.remove("hidden");
-      video.classList.toggle("mirrored", $("chk-mirror").checked);
       $("landmark-canvas").classList.remove("hidden");
       $("cam-placeholder").classList.add("hidden");
       $("btn-cam-stop").disabled = false;
 
+      // Avoid resetting recognizer or translated text on camera switch/track replacement!
+      if (alreadySame) {
+        remoteMobileClient.startFreezeWatchdog(video);
+        return;
+      }
       cameraRunning = true;
       await loadModelStatus();
       await ensureDetectorReady();
       if (modelStatus && modelStatus.ready) {
         setTranslating(true);
-        setTranslatorIdleState("waiting_hand");
       } else {
         setTranslating(false);
         setTranslatorIdleState("no_model");
@@ -406,9 +436,12 @@ async function ensureRemoteClient() {
       if (rafId) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(frameLoop);
     },
-    onStreamEnded: () => {
-      stopCamera({ keepMobilePanel: true });
-      setMobileConnBadge("disconnected", "Mobile disconnected");
+    onStreamEnded: (reason) => {
+      stopCamera({ keepMobilePanel: true, keepRecognizerText: true });
+      setMobileConnBadge(
+        reason === "stopped_by_user" ? "stopped_by_user" : "disconnected",
+        reason === "stopped_by_user" ? "Stopped by User" : "Disconnected"
+      );
     },
   });
   return remoteMobileClient;
@@ -452,8 +485,10 @@ async function connectMobileCamera() {
       qrPh.style.display = "block";
     }
 
-    $("btn-mobile-disconnect").disabled = false;
-    $("btn-mobile-retry").disabled = false;
+    if (remoteMobileClient) {
+      $("btn-mobile-disconnect").disabled = false;
+      $("btn-mobile-retry").disabled = false;
+    }
 
     const warn = $("mobile-url-warn");
     const warnings = [];
@@ -632,7 +667,7 @@ function setTranslatorIdleState(mode) {
   }
 }
 
-function stopCamera({ keepMobilePanel = false } = {}) {
+function stopCamera({ keepMobilePanel = false, keepRecognizerText = false } = {}) {
   cameraRunning = false;
   setTranslating(false);
   if (rafId) {
@@ -640,7 +675,9 @@ function stopCamera({ keepMobilePanel = false } = {}) {
     rafId = null;
   }
   stopBurstCapture();
-  recognizer.reset();
+  if (!keepRecognizerText) {
+    recognizer.reset();
+  }
 
   if (!keepMobilePanel && remoteMobileClient) {
     remoteMobileClient.stopFreezeWatchdog();
@@ -2392,6 +2429,13 @@ async function init() {
   $("btn-fallback-mobile").addEventListener("click", connectMobileCamera);
   $("btn-new-qr").addEventListener("click", connectMobileCamera);
   $("btn-mobile-disconnect").addEventListener("click", disconnectMobileCamera);
+  if ($("btn-mobile-stop")) {
+    $("btn-mobile-stop").addEventListener("click", async () => {
+      if (remoteMobileClient) await remoteMobileClient.stopStreamOnly();
+      stopCamera({ keepMobilePanel: true });
+      setMobileConnBadge("stopped_by_user", "Stopped by User");
+    });
+  }
   $("btn-mobile-retry").addEventListener("click", () => {
     if (remoteMobileClient) remoteMobileClient.retryConnection();
   });

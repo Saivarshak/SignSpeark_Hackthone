@@ -642,7 +642,8 @@ def test_wireless_mobile_camera_pairing_qr_rest_and_ws_signaling(client: TestCli
     # Dedicated mobile camera HTML page served cleanly
     mob_page = client.get("/mobile")
     assert mob_page.status_code == 200
-    assert "Start Mobile Camera" in mob_page.text
+    assert "Start Camera" in mob_page.text
+    assert "Switch Front/Back" in mob_page.text
     assert "audio: false" not in mob_page.text  # video-only JS lives in mobile_camera.js
 
     # Create temporary pairing session
@@ -699,6 +700,23 @@ def test_wireless_mobile_camera_pairing_qr_rest_and_ws_signaling(client: TestCli
             got = pc_ws.receive_json()
             assert got["type"] == "status"
             assert got["payload"]["state"] == "streaming"
+
+            # Switching camera keeps session active and paired!
+            mob_ws.send_json({"type": "status", "payload": {"state": "switching_camera", "facing": "user"}})
+            sw = pc_ws.receive_json()
+            assert sw["payload"]["state"] == "switching_camera"
+
+            # stop_stream keeps device paired (stopped_by_user)
+            mob_ws.send_json({"type": "stop_stream", "payload": {"by": "mobile"}})
+            st_stop = pc_ws.receive_json()
+            assert st_stop["type"] == "stop_stream"
+
+    # Keepalive extends session cleanly
+    ka = client.post(f"/api/remote-camera/sessions/{sid}/keepalive?role=mobile&token={mob_tok}")
+    assert ka.status_code == 200
+    assert ka.json()["ok"] is True
+    assert ka.json()["status"]["mobile_claimed"] is True
+    assert ka.json()["status"]["state"] == "stopped_by_user"
 
     # Closing session cleans up and marks expired for further polling
     assert client.delete(f"/api/remote-camera/sessions/{sid}?token={pc_tok}").status_code == 200

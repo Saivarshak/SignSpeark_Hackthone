@@ -1,8 +1,28 @@
 /**
  * PC-side WebRTC Wireless Mobile Camera receiver.
- * Handles pairing session creation, QR display metadata, dual WebSocket / HTTP polling
- * signaling, adaptive ICE reconnection, freeze detection, and clean track teardown.
+ *
+ * Key guarantees:
+ *  - Pairing session stays active until the user explicitly clicks Unpair Device.
+ *  - `stopStreaming()` pauses video WITHOUT destroying the pairing session.
+ *  - Front/back camera switches happen seamlessly via `replaceTrack()` without
+ *    tearing down the `<video>` element, MediaPipe detector, or translated text.
+ *  - Keep-alive heartbeat + automatic reconnection on transient network blips
+ *    or `online` events, guarded by `stoppedByUser`.
+ *  - Supports instant WebSocket signaling + automatic HTTP polling fallback (Vercel).
  */
+
+const STATE_LABELS = {
+  waiting: "Waiting for mobile…",
+  paired: "Connected",
+  permission_required: "Camera permission required",
+  streaming: "Connected",
+  switching_camera: "Switching Camera",
+  reconnecting: "Reconnecting",
+  interrupted: "Reconnecting",
+  stopped_by_user: "Stopped by User",
+  disconnected: "Disconnected",
+  expired: "Disconnected",
+};
 
 export class RemoteMobileCameraClient {
   constructor({ onState, onStream, onStreamEnded }) {
@@ -15,17 +35,28 @@ export class RemoteMobileCameraClient {
     this.pc = null;
     this.usePolling = false;
     this.pollTimer = null;
+    this.heartbeatTimer = null;
+    this.autoRetryTimer = null;
     this.lastSeq = 0;
     this.closed = false;
+    this.stoppedByUser = false;
     this.remoteStream = null;
     this.freezeTimer = null;
     this.lastVideoTime = -1;
     this.stallTicks = 0;
+    this._onlineHandler = () => {
+      if (!this.closed && !this.stoppedByUser && this.session) {
+        this.emitState("reconnecting", "Reconnecting");
+        this.retryConnection();
+      }
+    };
+    window.addEventListener("online", this._onlineHandler);
   }
 
   async createSession() {
     this.disconnect({ notify: true });
     this.closed = false;
+    this.stoppedByUser = false;
 
     const res = await fetch("/api/remote-camera/sessions", { method: "POST" });
     const data = await res.json().catch(() => ({}));
@@ -34,13 +65,14 @@ export class RemoteMobileCameraClient {
     }
     this.session = data;
     this.lastSeq = 0;
-    this.emitState("waiting", "Waiting for mobile connection");
+    this.emitState("waiting", STATE_LABELS.waiting);
+    this._startHeartbeat();
     this._connectSignaling();
     return data;
   }
 
   emitState(code, label, extra = {}) {
-    this.onState({ code, label, session: this.session, ...extra });
+    this.onState({ code, label: label || STATE_LABELS[code] || code, session: this.session, ...extra });
   }
 
   async _sendSignal(type, payload = {}) {
@@ -61,11 +93,24 @@ export class RemoteMobileCameraClient {
     }).catch(() => {});
   }
 
+  _stopHeartbeat() {
+    if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+  }
+
+  _startHeartbeat() {
+    this._stopHeartbeat();
+    this.heartbeatTimer = setInterval(async () => {
+      if (!this.session || this.closed) return;
+      await fetch(
+        `/api/remote-camera/sessions/${encodeURIComponent(this.session.session_id)}/keepalive` +
+        `?role=pc&token=${encodeURIComponent(this.session.pc_token)}`,
+        { method: "POST" }
+      ).catch(() => {});
+    }, 15000);
+  }
+
   _stopPolling() {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
+    if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   }
 
   _startPolling() {
@@ -81,7 +126,7 @@ export class RemoteMobileCameraClient {
         if (!res.ok) return;
         const data = await res.json();
         if (data.status && data.status.state === "expired") {
-          this.emitState("expired", "Pairing session expired");
+          this.emitState("disconnected", "Disconnected");
           this._stopPolling();
           return;
         }
@@ -134,7 +179,7 @@ export class RemoteMobileCameraClient {
       clearTimeout(fallbackTimer);
       if (this.closed) return;
       if (ev.code === 4404) {
-        this.emitState("expired", "Pairing session expired");
+        this.emitState("disconnected", "Disconnected");
         return;
       }
       if (!this.usePolling) this._startPolling();
@@ -148,9 +193,19 @@ export class RemoteMobileCameraClient {
     };
   }
 
+  _scheduleAutoRetry() {
+    if (this.closed || this.stoppedByUser || !this.session || this.autoRetryTimer) return;
+    this.autoRetryTimer = setTimeout(() => {
+      this.autoRetryTimer = null;
+      if (this.closed || this.stoppedByUser || !this.session) return;
+      if (this.pc && this.pc.connectionState === "connected") return;
+      this.retryConnection();
+    }, 2800);
+  }
+
   _createPeerConnection() {
     if (this.pc) {
-      try { this.pc.close(); } catch (_e) {}
+      try { this.pc.onconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
       this.pc = null;
     }
     const iceServers = (this.session && this.session.ice_servers) || [
@@ -165,22 +220,29 @@ export class RemoteMobileCameraClient {
     this.pc.ontrack = (ev) => {
       const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
       this.remoteStream = stream;
-      this.emitState("streaming", "Receiving live video");
+      this.stoppedByUser = false;
+      this.emitState("streaming", "Connected");
       this.onStream(stream);
     };
 
     this.pc.onconnectionstatechange = () => {
-      const st = this.pc ? this.pc.connectionState : "closed";
+      if (!this.pc) return;
+      const st = this.pc.connectionState;
       if (st === "connected") {
-        this.emitState("streaming", "Receiving live video");
+        if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+        this.emitState("streaming", "Connected");
       } else if (st === "disconnected") {
-        this.emitState("interrupted", "Connection interrupted");
+        if (!this.stoppedByUser) {
+          this.emitState("reconnecting", "Reconnecting");
+          this._scheduleAutoRetry();
+        }
       } else if (st === "failed") {
-        this.emitState("interrupted", "Connection interrupted", {
-          error:
-            "WebRTC peer connection failed. Ensure both devices are on the same Wi-Fi network " +
-            "(guest Wi-Fi/firewalls can block peer-to-peer video). For cross-network use, configure a TURN relay.",
-        });
+        if (!this.stoppedByUser) {
+          this.emitState("reconnecting", "Reconnecting", {
+            error: "WebRTC stream interrupted — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).",
+          });
+          this._scheduleAutoRetry();
+        }
       }
     };
     return this.pc;
@@ -188,35 +250,51 @@ export class RemoteMobileCameraClient {
 
   async _handleSignal(type, payload) {
     if (type === "offer" && payload) {
+      this.stoppedByUser = false;
       const conn = this._createPeerConnection();
       await conn.setRemoteDescription(new RTCSessionDescription(payload));
       const answer = await conn.createAnswer();
       await conn.setLocalDescription(answer);
       await this._sendSignal("answer", conn.localDescription.toJSON());
-      this.emitState("paired", "Mobile connected");
+      this.emitState("paired", "Connected");
     } else if (type === "ice" && this.pc && payload) {
       try {
         await this.pc.addIceCandidate(new RTCIceCandidate(payload));
       } catch (_e) {}
     } else if (type === "status" && payload && payload.state) {
-      const map = {
-        waiting: "Waiting for mobile connection",
-        paired: "Mobile connected",
-        permission_required: "Camera permission required",
-        streaming: "Receiving live video",
-        interrupted: "Connection interrupted",
-        disconnected: "Mobile disconnected",
-        expired: "Pairing session expired",
-      };
       const code = payload.state;
-      this.emitState(code, map[code] || code);
+      if (code === "switching_camera") {
+        // NEVER tear down video or recognizer during camera switch!
+        this.stallTicks = 0;
+        this.emitState("switching_camera", "Switching Camera", { facing: payload.facing });
+        return;
+      }
+      if (code === "stopped_by_user") {
+        this.stoppedByUser = true;
+        this._teardownMedia();
+        this.emitState("stopped_by_user", "Stopped by User");
+        this.onStreamEnded("stopped_by_user");
+        return;
+      }
+      if (code === "reconnecting" || code === "interrupted") {
+        if (!this.stoppedByUser) this.emitState("reconnecting", "Reconnecting");
+        return;
+      }
       if (code === "disconnected") {
         this._teardownMedia();
+        this.emitState("disconnected", "Disconnected");
         this.onStreamEnded("disconnected");
+        return;
       }
+      this.emitState(code, STATE_LABELS[code] || code, { facing: payload.facing });
+    } else if (type === "stop_stream") {
+      this.stoppedByUser = true;
+      this._teardownMedia();
+      this.emitState("stopped_by_user", "Stopped by User");
+      this.onStreamEnded("stopped_by_user");
     } else if (type === "disconnect") {
       this._teardownMedia();
-      this.emitState("disconnected", "Mobile disconnected");
+      this.emitState("disconnected", "Disconnected");
       this.onStreamEnded("disconnected");
     }
   }
@@ -226,41 +304,49 @@ export class RemoteMobileCameraClient {
     this.lastVideoTime = -1;
     this.stallTicks = 0;
     this.freezeTimer = setInterval(() => {
-      if (!this.remoteStream || !videoEl) return;
+      if (!this.remoteStream || !videoEl || this.stoppedByUser) return;
       if (videoEl.readyState >= 2) {
         if (videoEl.currentTime === this.lastVideoTime) {
           this.stallTicks += 1;
-          if (this.stallTicks >= 3) {
-            this.emitState("interrupted", "Connection interrupted");
+          if (this.stallTicks >= 4) {
+            this.emitState("reconnecting", "Reconnecting");
+            this._scheduleAutoRetry();
           }
         } else {
-          if (this.stallTicks >= 3) {
-            this.emitState("streaming", "Receiving live video");
+          if (this.stallTicks >= 4) {
+            this.emitState("streaming", "Connected");
           }
           this.stallTicks = 0;
           this.lastVideoTime = videoEl.currentTime;
         }
       }
-    }, 1200);
+    }, 1500);
   }
 
   stopFreezeWatchdog() {
-    if (this.freezeTimer) {
-      clearInterval(this.freezeTimer);
-      this.freezeTimer = null;
-    }
+    if (this.freezeTimer) { clearInterval(this.freezeTimer); this.freezeTimer = null; }
+  }
+
+  async stopStreamOnly() {
+    // Pause/stop streaming cleanly while KEEPING the mobile device paired!
+    this.stoppedByUser = true;
+    if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+    this._teardownMedia();
+    await this._sendSignal("stop_stream", { by: "pc" });
+    this.emitState("stopped_by_user", "Stopped by User");
   }
 
   async retryConnection() {
     if (!this.session) return this.createSession();
-    this.emitState("paired", "Mobile connected");
+    this.stoppedByUser = false;
+    this.emitState("reconnecting", "Reconnecting");
     await this._sendSignal("retry", {});
   }
 
   _teardownMedia() {
     this.stopFreezeWatchdog();
     if (this.pc) {
-      try { this.pc.close(); } catch (_e) {}
+      try { this.pc.onconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
       this.pc = null;
     }
     if (this.remoteStream) {
@@ -271,6 +357,9 @@ export class RemoteMobileCameraClient {
 
   disconnect({ notify = true } = {}) {
     this.closed = true;
+    this.stoppedByUser = true;
+    if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+    this._stopHeartbeat();
     this._stopPolling();
     this._teardownMedia();
 

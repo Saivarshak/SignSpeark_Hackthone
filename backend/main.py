@@ -665,6 +665,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Invalid session token.")
         return sess.to_public_status(role)
 
+    @app.post("/api/remote-camera/sessions/{session_id}/keepalive", tags=["Remote Camera"])
+    def keepalive_remote_camera_session(session_id: str, role: str = Query(...), token: str = Query(...)):
+        sess = remote_cam.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
+        try:
+            return {"ok": True, "status": remote_cam.keepalive(sess, role, token)}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token.") from exc
+
     @app.post("/api/remote-camera/sessions/{session_id}/signal", tags=["Remote Camera"])
     def post_remote_camera_signal(session_id: str, payload: RemoteSignalRequest):
         sess = remote_cam.get_session(session_id)

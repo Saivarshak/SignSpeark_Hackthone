@@ -24,8 +24,19 @@ from typing import Any
 from fastapi import WebSocket
 
 PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # Excludes ambiguous 0/O/1/I
-DEFAULT_TTL_SECONDS = 15 * 60  # 15 minutes
+DEFAULT_TTL_SECONDS = 24 * 60 * 60  # 24 hours, rolling-extended on activity until unpaired
 MAX_SIGNAL_HISTORY = 120
+VALID_SESSION_STATES = (
+    "waiting",
+    "paired",
+    "permission_required",
+    "streaming",
+    "switching_camera",
+    "reconnecting",
+    "interrupted",
+    "stopped_by_user",
+    "disconnected",
+)
 
 
 def _gen_pairing_code(length: int = 6) -> str:
@@ -54,8 +65,11 @@ class RemoteSession:
     def is_expired(self) -> bool:
         return time.time() >= self.expires_at
 
-    def touch(self) -> None:
-        self.last_activity = time.time()
+    def touch(self, ttl_seconds: int | None = None) -> None:
+        now = time.time()
+        self.last_activity = now
+        if ttl_seconds and not self.is_expired:
+            self.expires_at = max(self.expires_at, now + ttl_seconds)
 
     def push_signal(self, target_role: str, sender_role: str, msg_type: str, payload: Any) -> dict[str, Any]:
         ev = {
@@ -301,19 +315,16 @@ class RemoteCameraManager:
                 raise PermissionError("invalid_token")
             if msg_type == "status" and isinstance(payload, dict):
                 new_state = str(payload.get("state") or "").strip()
-                if new_state in (
-                    "waiting",
-                    "paired",
-                    "permission_required",
-                    "streaming",
-                    "interrupted",
-                    "disconnected",
-                ):
+                if new_state in VALID_SESSION_STATES:
                     sess.state = new_state
+            elif msg_type == "stop_stream":
+                # Keep pairing active when user pauses/stops streaming
+                sess.state = "stopped_by_user"
             elif msg_type == "disconnect":
                 sess.state = "disconnected"
                 if sender_role == "mobile":
                     sess.mobile_claimed = False
+            sess.touch(self.ttl_seconds)
             target_role = "mobile" if sender_role == "pc" else "pc"
             ev = sess.push_signal(target_role, sender_role, msg_type, payload)
             self._save_remote(sess)
@@ -341,6 +352,14 @@ class RemoteCameraManager:
                 "latest_seq": latest,
             }
 
+    def keepalive(self, sess: RemoteSession, role: str, token: str) -> dict[str, Any]:
+        with self._lock:
+            if not self.verify_token(sess, role, token):
+                raise PermissionError("invalid_token")
+            sess.touch(self.ttl_seconds)
+            self._save_remote(sess)
+            return sess.to_public_status(role)
+
     async def attach_ws(self, sess: RemoteSession, role: str, ws: WebSocket) -> None:
         with self._lock:
             if role == "pc":
@@ -348,9 +367,9 @@ class RemoteCameraManager:
             else:
                 sess.mobile_ws = ws
                 sess.mobile_claimed = True
-                if sess.state in ("waiting", "disconnected", "interrupted"):
+                if sess.state in ("waiting", "disconnected", "interrupted", "reconnecting"):
                     sess.state = "paired"
-            sess.touch()
+            sess.touch(self.ttl_seconds)
 
         # Notify peer immediately over WebSocket if connected
         peer_ws = sess.mobile_ws if role == "pc" else sess.pc_ws
@@ -373,8 +392,9 @@ class RemoteCameraManager:
                 sess.pc_ws = None
             elif role == "mobile" and sess.mobile_ws is ws:
                 sess.mobile_ws = None
-                if sess.state in ("paired", "streaming", "permission_required"):
-                    sess.state = "disconnected"
+                # Brief WebSocket drops must NOT destroy pairing or claim — mark reconnecting!
+                if sess.state in ("paired", "streaming", "switching_camera", "permission_required"):
+                    sess.state = "reconnecting"
                 peer_ws = sess.pc_ws
         if peer_ws is not None:
             try:
@@ -400,21 +420,18 @@ class RemoteCameraManager:
         with self._lock:
             if msg_type == "status" and isinstance(payload, dict):
                 new_state = str(payload.get("state") or "").strip()
-                if new_state in (
-                    "waiting",
-                    "paired",
-                    "permission_required",
-                    "streaming",
-                    "interrupted",
-                    "disconnected",
-                ):
+                if new_state in VALID_SESSION_STATES:
                     sess.state = new_state
+            elif msg_type == "stop_stream":
+                sess.state = "stopped_by_user"
             elif msg_type == "disconnect":
                 sess.state = "disconnected"
                 if sender_role == "mobile":
                     sess.mobile_claimed = False
+            sess.touch(self.ttl_seconds)
             target_role = "mobile" if sender_role == "pc" else "pc"
             ev = sess.push_signal(target_role, sender_role, msg_type, payload)
+            self._save_remote(sess)
             peer_ws = sess.mobile_ws if sender_role == "pc" else sess.pc_ws
 
         if peer_ws is not None:

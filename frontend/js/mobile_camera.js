@@ -1,7 +1,15 @@
 /**
  * SignSpeak Mobile Wireless Camera (WebRTC video-only sender).
- * Supports instant WebSocket signaling (local Uvicorn / persistent hosts)
- * with automatic REST HTTP polling fallback (Vercel serverless).
+ *
+ * Key guarantees:
+ *  - Seamless front/back camera switching via RTCRtpSender.replaceTrack()
+ *    WITHOUT closing the WebRTC connection or unpairing the device.
+ *  - Releases previous camera track cleanly (clearing `onended` first so
+ *    Android/iOS hardware release never triggers a fake disconnect).
+ *  - Screen Wake Lock API keeps mobile screen awake while streaming.
+ *  - Rolling keep-alive heartbeat + automatic reconnection on Wi-Fi drops
+ *    or `online` events, guarded by `stoppedByUser`.
+ *  - Instant WebSocket signaling with automatic HTTP polling fallback (Vercel).
  */
 
 const $ = (id) => document.getElementById(id);
@@ -14,14 +22,21 @@ let iceServers = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.
 let ws = null;
 let usePolling = false;
 let pollTimer = null;
+let heartbeatTimer = null;
+let reconnectTimer = null;
+let statsTimer = null;
 let lastSeq = 0;
 
 let pc = null;
+let activeVideoSender = null;
 let localStream = null;
-let facingMode = "environment"; // Prefer rear camera for signing
+let facingMode = "environment"; // Prefer rear camera initially
 let cameraActive = false;
-let statsTimer = null;
-let disconnectedByUser = false;
+let switchingCamera = false;
+let stoppedByUser = false;
+let unpairedByUser = false;
+let wakeLock = null;
+let reconnectAttempts = 0;
 
 function showErr(msg) {
   const box = $("mob-error-box");
@@ -62,8 +77,26 @@ function checkSecureContext() {
   }
 }
 
+async function acquireWakeLock() {
+  if (!("wakeLock" in navigator) || document.hidden || wakeLock) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => {
+      wakeLock = null;
+    });
+  } catch (_e) {
+    wakeLock = null;
+  }
+}
+
+async function releaseWakeLock() {
+  if (!wakeLock) return;
+  try { await wakeLock.release(); } catch (_e) {}
+  wakeLock = null;
+}
+
 async function sendSignal(type, payload = {}) {
-  if (!sessionId || !mobileToken) return;
+  if (!sessionId || !mobileToken || unpairedByUser) return;
   if (ws && ws.readyState === WebSocket.OPEN && !usePolling) {
     ws.send(JSON.stringify({ type, payload }));
     return;
@@ -71,7 +104,22 @@ async function sendSignal(type, payload = {}) {
   await apiJson(`/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal`, {
     method: "POST",
     body: JSON.stringify({ role: "mobile", token: mobileToken, type, payload }),
-  });
+  }).catch(() => {});
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(async () => {
+    if (!sessionId || !mobileToken || unpairedByUser) return;
+    await apiJson(
+      `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/keepalive?role=mobile&token=${encodeURIComponent(mobileToken)}`,
+      { method: "POST" }
+    ).catch(() => {});
+  }, 15000);
 }
 
 function stopPolling() {
@@ -82,10 +130,10 @@ function startPolling() {
   stopPolling();
   usePolling = true;
   pollTimer = setInterval(async () => {
-    if (!sessionId || !mobileToken || disconnectedByUser) return;
+    if (!sessionId || !mobileToken || unpairedByUser) return;
     const res = await apiJson(
       `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal?role=mobile&token=${encodeURIComponent(mobileToken)}&after=${lastSeq}`
-    );
+    ).catch(() => ({ ok: false, data: {} }));
     if (!res.ok) return;
     if (res.data.status && res.data.status.state === "expired") {
       handleExpired();
@@ -100,7 +148,7 @@ function startPolling() {
 }
 
 function connectSignaling() {
-  if (disconnectedByUser) return;
+  if (unpairedByUser) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${proto}//${location.host}/ws/remote-camera/${encodeURIComponent(sessionId)}?role=mobile&token=${encodeURIComponent(mobileToken)}`;
 
@@ -124,7 +172,9 @@ function connectSignaling() {
     clearTimeout(fallbackTimer);
     usePolling = false;
     stopPolling();
-    setBadges("Paired", "badge-indigo", "Connected to PC", cameraActive ? "Negotiating…" : "Ready");
+    if (!cameraActive && !stoppedByUser) {
+      setBadges("Connected", "badge-indigo", "Paired to PC", "Tap Start Camera");
+    }
   };
 
   ws.onmessage = async (event) => {
@@ -142,10 +192,10 @@ function connectSignaling() {
     }
     if (ev.code === 4403) {
       showErr("Unauthorized pairing link. Scan a fresh QR code from your PC.");
-      setBadges("Unauthorized", "badge-danger", "Invalid token", "Blocked");
+      setBadges("Disconnected", "badge-danger", "Invalid token", "Blocked");
       return;
     }
-    if (!disconnectedByUser && !usePolling) {
+    if (!unpairedByUser && !usePolling) {
       startPolling();
     }
   };
@@ -159,16 +209,45 @@ function connectSignaling() {
 }
 
 function handleExpired() {
-  stopCamera();
+  stopStreaming({ userInitiated: false });
   stopPolling();
-  showErr("This pairing session has expired. Generate a new QR code on your PC.");
-  setBadges("Expired", "badge-danger", "Session expired", "Stopped");
+  stopHeartbeat();
+  showErr("Pairing session expired or was unpaired. Scan a new QR code on your PC.");
+  setBadges("Disconnected", "badge-danger", "Session ended", "Stopped");
+}
+
+function cancelAutoReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleAutoReconnect(reason = "connection dropped") {
+  if (stoppedByUser || unpairedByUser || !cameraActive || !localStream || switchingCamera) return;
+  if (reconnectTimer) return;
+  reconnectAttempts += 1;
+  const delayMs = Math.min(6000, 1400 * Math.min(reconnectAttempts, 4));
+  setBadges("Reconnecting", "badge-warn", "Paired", `Reconnecting (${reason})…`);
+  sendSignal("status", { state: "reconnecting" });
+
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (stoppedByUser || unpairedByUser || !cameraActive || !localStream || switchingCamera) return;
+    if (pc && (pc.connectionState === "connected" || pc.connectionState === "connecting")) return;
+    try {
+      await startOffer();
+    } catch (_err) {
+      scheduleAutoReconnect("retry");
+    }
+  }, delayMs);
 }
 
 function createPeerConnection() {
   if (pc) {
-    try { pc.close(); } catch (_e) {}
+    try { pc.onconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
     pc = null;
+    activeVideoSender = null;
   }
   pc = new RTCPeerConnection({ iceServers });
 
@@ -177,24 +256,27 @@ function createPeerConnection() {
   };
 
   pc.onconnectionstatechange = () => {
-    const st = pc ? pc.connectionState : "closed";
+    if (!pc) return;
+    const st = pc.connectionState;
     if (st === "connected") {
-      setBadges("Live", "badge-success", "Paired", "Streaming live video");
-      sendSignal("status", { state: "streaming" });
+      cancelAutoReconnect();
+      reconnectAttempts = 0;
+      setBadges("Connected", "badge-success", "Paired", "Connected");
+      sendSignal("status", { state: "streaming", facing: facingMode });
       showInfo("");
+      showErr("");
       startAdaptiveQualityMonitor();
     } else if (st === "connecting") {
-      setBadges("Connecting…", "badge-info", "Paired", "Connecting video…");
+      if (!switchingCamera) setBadges("Reconnecting", "badge-info", "Paired", "Connecting video…");
     } else if (st === "disconnected") {
-      setBadges("Interrupted", "badge-warn", "Paired", "Connection interrupted");
-      sendSignal("status", { state: "interrupted" });
+      if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
+        scheduleAutoReconnect("network blip");
+      }
     } else if (st === "failed") {
-      setBadges("Failed", "badge-danger", "Paired", "WebRTC failed");
-      showErr(
-        "Direct peer-to-peer video failed (different Wi-Fi, guest network, or strict NAT/firewall). " +
-        "Connect both devices to the same Wi-Fi, or configure a TURN relay server on the backend."
-      );
-      sendSignal("status", { state: "interrupted" });
+      if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
+        showErr("Connection lost — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
+        scheduleAutoReconnect("ICE failed");
+      }
     }
   };
   return pc;
@@ -205,7 +287,7 @@ async function applyAdaptiveVideoParams(sender) {
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].maxBitrate = 750_000; // Adaptive cap for low-latency Wi-Fi
+    params.encodings[0].maxBitrate = 750_000;
     params.encodings[0].maxFramerate = 24;
     params.degradationPreference = "maintain-framerate";
     await sender.setParameters(params);
@@ -230,17 +312,220 @@ function startAdaptiveQualityMonitor() {
   }, 1500);
 }
 
-async function startOffer() {
-  if (!localStream) return;
-  const conn = createPeerConnection();
-  for (const track of localStream.getVideoTracks()) {
-    const sender = conn.addTrack(track, localStream);
-    applyAdaptiveVideoParams(sender);
+async function openCameraStream(targetFacing) {
+  const baseVideo = {
+    width: { ideal: 640, max: 960 },
+    height: { ideal: 480, max: 720 },
+    frameRate: { ideal: 24, max: 30 },
+  };
+  // Try exact facingMode first so switching Rear <-> Front reliably selects the other lens
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { ...baseVideo, facingMode: { exact: targetFacing } },
+      audio: false,
+    });
+  } catch (err) {
+    if (err.name === "OverconstrainedError" || err.name === "ConstraintNotSatisfiedError") {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { ...baseVideo, facingMode: { ideal: targetFacing } },
+        audio: false,
+      });
+    }
+    throw err;
   }
+}
+
+function releaseLocalTracks() {
+  if (!localStream) return;
+  for (const t of localStream.getTracks()) {
+    t.onended = null; // CRITICAL: never fire fake disconnect on intentional switch/stop!
+    try { t.stop(); } catch (_e) {}
+  }
+  localStream = null;
+}
+
+function attachTrackEndedGuard(track) {
+  if (!track) return;
+  track.onended = () => {
+    if (switchingCamera || stoppedByUser || unpairedByUser) return;
+    // Unexpected OS camera revoke -> notify PC and wait for user/retry
+    setBadges("Reconnecting", "badge-warn", "Paired", "Camera interrupted");
+    sendSignal("status", { state: "reconnecting" });
+  };
+}
+
+function updateLocalPreview(stream, isFront) {
+  const video = $("mob-video");
+  video.srcObject = stream;
+  video.classList.remove("hidden");
+  video.classList.toggle("mirrored", Boolean(isFront));
+  video.play().catch(() => {});
+  $("mob-placeholder").classList.add("hidden");
+  $("mob-hud-status").textContent = isFront ? "Front Live" : "Rear Live";
+  $("mob-facing-badge").textContent = isFront ? "Front" : "Rear";
+}
+
+async function startOffer() {
+  if (!localStream || stoppedByUser || unpairedByUser) return;
+  const conn = createPeerConnection();
+  const track = localStream.getVideoTracks()[0];
+  if (!track) return;
+  activeVideoSender = conn.addTrack(track, localStream);
+  await applyAdaptiveVideoParams(activeVideoSender);
   const offer = await conn.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
   await conn.setLocalDescription(offer);
   await sendSignal("offer", conn.localDescription.toJSON());
-  setBadges("Connecting…", "badge-info", "Paired", "Sending video offer…");
+  setBadges("Reconnecting", "badge-info", "Paired", "Sending video…");
+}
+
+async function startMobileCamera() {
+  showErr("");
+  showInfo("");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showErr("Camera API unavailable. Open this page over HTTPS.");
+    return;
+  }
+  stoppedByUser = false;
+  cancelAutoReconnect();
+
+  sendSignal("status", { state: "permission_required" });
+  setBadges("Reconnecting", "badge-info", "Paired", "Requesting camera…");
+
+  let newStream = null;
+  try {
+    releaseLocalTracks();
+    newStream = await openCameraStream(facingMode);
+    localStream = newStream;
+  } catch (err) {
+    let msg = `Could not start camera: ${err.message || err}`;
+    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+      msg = "Camera permission denied. Allow camera access in browser settings and tap Start Camera.";
+    } else if (err.name === "NotFoundError") {
+      msg = "No camera found on this device.";
+    } else if (err.name === "NotReadableError") {
+      msg = "Camera is in use by another app. Close other camera apps and retry.";
+    }
+    showErr(msg);
+    setBadges("Disconnected", "badge-warn", "Paired", "Camera blocked");
+    sendSignal("status", { state: "permission_required" });
+    return;
+  }
+
+  cameraActive = true;
+  $("btn-mob-start").disabled = true;
+  $("btn-mob-stop").disabled = false;
+  updateLocalPreview(localStream, facingMode === "user");
+  attachTrackEndedGuard(localStream.getVideoTracks()[0]);
+  await acquireWakeLock();
+  await startOffer();
+}
+
+function stopStreaming({ userInitiated = true } = {}) {
+  cameraActive = false;
+  switchingCamera = false;
+  if (userInitiated) stoppedByUser = true;
+  cancelAutoReconnect();
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  if (pc) {
+    try { pc.onconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
+    pc = null;
+  }
+  activeVideoSender = null;
+  releaseLocalTracks();
+  releaseWakeLock();
+
+  const video = $("mob-video");
+  video.srcObject = null;
+  video.classList.add("hidden");
+  $("mob-placeholder").classList.remove("hidden");
+  $("mob-hud-status").textContent = "Camera off";
+  $("mob-hud-res").textContent = "—";
+  $("btn-mob-start").disabled = false;
+  $("btn-mob-stop").disabled = true;
+
+  if (userInitiated) {
+    setBadges("Stopped by User", "badge-neutral", "Still paired", "Stopped by User");
+    sendSignal("stop_stream", { by: "mobile" });
+  }
+}
+
+async function switchFacing() {
+  if (switchingCamera) return;
+  const prevFacing = facingMode;
+  const nextFacing = facingMode === "environment" ? "user" : "environment";
+  facingMode = nextFacing;
+  $("mob-facing-badge").textContent = nextFacing === "environment" ? "Rear" : "Front";
+
+  if (!cameraActive) return;
+
+  switchingCamera = true;
+  showErr("");
+  setBadges("Switching Camera", "badge-info", "Paired", `Switching to ${nextFacing === "user" ? "front" : "rear"}…`);
+  sendSignal("status", { state: "switching_camera", facing: nextFacing });
+
+  try {
+    // 1. Release previous camera track cleanly FIRST (Android/iOS often block opening both lenses at once)
+    releaseLocalTracks();
+
+    // 2. Open the requested lens (video only)
+    const newStream = await openCameraStream(nextFacing);
+    localStream = newStream;
+    const newTrack = newStream.getVideoTracks()[0];
+    if (!newTrack) throw new Error("No video track returned by camera.");
+
+    // 3. Update local mobile preview & track guard
+    updateLocalPreview(newStream, nextFacing === "user");
+    attachTrackEndedGuard(newTrack);
+
+    // 4. Replace the outgoing WebRTC track IN-PLACE without closing peer or unpairing!
+    if (pc && activeVideoSender && pc.connectionState !== "closed" && pc.connectionState !== "failed") {
+      await activeVideoSender.replaceTrack(newTrack);
+      await applyAdaptiveVideoParams(activeVideoSender);
+      setBadges("Connected", "badge-success", "Paired", "Connected");
+      sendSignal("status", { state: "streaming", facing: nextFacing });
+    } else {
+      await startOffer();
+    }
+  } catch (err) {
+    facingMode = prevFacing;
+    $("mob-facing-badge").textContent = prevFacing === "environment" ? "Rear" : "Front";
+    showErr(`Could not switch camera: ${err.message || err}. Attempting to restore previous camera.`);
+    try {
+      const restore = await openCameraStream(prevFacing);
+      localStream = restore;
+      const rTrack = restore.getVideoTracks()[0];
+      updateLocalPreview(restore, prevFacing === "user");
+      attachTrackEndedGuard(rTrack);
+      if (pc && activeVideoSender && pc.connectionState !== "closed") {
+        await activeVideoSender.replaceTrack(rTrack);
+      } else {
+        await startOffer();
+      }
+      setBadges("Connected", "badge-success", "Paired", "Connected");
+      sendSignal("status", { state: "streaming", facing: prevFacing });
+    } catch (_e2) {
+      setBadges("Disconnected", "badge-danger", "Paired", "Camera error");
+      sendSignal("status", { state: "interrupted" });
+    }
+  } finally {
+    switchingCamera = false;
+  }
+}
+
+async function unpairDevice() {
+  unpairedByUser = true;
+  stopStreaming({ userInitiated: true });
+  stopPolling();
+  stopHeartbeat();
+  if (sessionId && mobileToken) {
+    await sendSignal("disconnect", { by: "mobile" });
+    await fetch(`/api/remote-camera/sessions/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(mobileToken)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+  }
+  if (ws) { try { ws.close(); } catch (_e) {} ws = null; }
+  setBadges("Disconnected", "badge-neutral", "Unpaired", "Stopped by User");
+  showInfo("Device unpaired and camera released.");
 }
 
 async function handleSignal(type, payload) {
@@ -253,124 +538,20 @@ async function handleSignal(type, payload) {
       await pc.addIceCandidate(new RTCIceCandidate(payload));
     } catch (_e) {}
   } else if (type === "retry") {
-    if (cameraActive && localStream) {
+    if (!stoppedByUser && !unpairedByUser && cameraActive && localStream) {
       await startOffer();
     }
+  } else if (type === "stop_stream") {
+    stopStreaming({ userInitiated: true });
+    showInfo("Streaming stopped from PC. Tap Start Camera anytime to resume — still paired.");
   } else if (type === "disconnect") {
-    disconnectedByUser = true;
-    stopCamera();
+    unpairedByUser = true;
+    stopStreaming({ userInitiated: false });
     stopPolling();
-    setBadges("Disconnected", "badge-neutral", "PC disconnected", "Stopped");
-    showInfo("Disconnected by PC. Scan a new QR code on the PC to reconnect.");
+    stopHeartbeat();
+    setBadges("Disconnected", "badge-neutral", "Unpaired by PC", "Stopped by User");
+    showInfo("Unpaired by PC. Scan a new QR code on the PC to pair again.");
   }
-}
-
-async function startMobileCamera() {
-  showErr("");
-  showInfo("");
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showErr("Camera API unavailable. Make sure you opened this page over HTTPS.");
-    return;
-  }
-
-  sendSignal("status", { state: "permission_required" });
-  setBadges("Permission…", "badge-info", "Paired", "Requesting camera…");
-
-  const constraints = {
-    video: {
-      facingMode: { ideal: facingMode },
-      width: { ideal: 640, max: 960 },
-      height: { ideal: 480, max: 720 },
-      frameRate: { ideal: 24, max: 30 },
-    },
-    audio: false, // STRICTLY video only!
-  };
-
-  try {
-    const newStream = await navigator.mediaDevices.getUserMedia(constraints);
-    if (localStream) localStream.getTracks().forEach((t) => t.stop());
-    localStream = newStream;
-  } catch (err) {
-    let msg = `Could not start camera: ${err.message || err}`;
-    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-      msg = "Camera permission denied. Allow camera access in your mobile browser settings and tap Start Mobile Camera again.";
-    } else if (err.name === "NotFoundError") {
-      msg = "No camera found on this mobile device.";
-    } else if (err.name === "NotReadableError") {
-      msg = "Mobile camera is busy in another app. Close other camera apps and retry.";
-    }
-    showErr(msg);
-    setBadges("Permission needed", "badge-warn", "Paired", "Camera blocked");
-    sendSignal("status", { state: "permission_required" });
-    return;
-  }
-
-  const video = $("mob-video");
-  video.srcObject = localStream;
-  video.classList.remove("hidden");
-  video.classList.toggle("mirrored", facingMode === "user");
-  await video.play().catch(() => {});
-
-  $("mob-placeholder").classList.add("hidden");
-  $("btn-mob-start").disabled = true;
-  $("btn-mob-stop").disabled = false;
-  $("mob-hud-status").textContent = "Live";
-  $("mob-facing-badge").textContent = facingMode === "environment" ? "Rear" : "Front";
-  cameraActive = true;
-
-  const track = localStream.getVideoTracks()[0];
-  if (track) {
-    track.onended = () => {
-      stopCamera();
-      sendSignal("status", { state: "interrupted" });
-    };
-  }
-
-  await startOffer();
-}
-
-function stopCamera() {
-  cameraActive = false;
-  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-  if (pc) {
-    try { pc.close(); } catch (_e) {}
-    pc = null;
-  }
-  if (localStream) {
-    localStream.getTracks().forEach((t) => t.stop());
-    localStream = null;
-  }
-  const video = $("mob-video");
-  video.srcObject = null;
-  video.classList.add("hidden");
-  $("mob-placeholder").classList.remove("hidden");
-  $("mob-hud-status").textContent = "Camera off";
-  $("mob-hud-res").textContent = "—";
-  $("btn-mob-start").disabled = false;
-  $("btn-mob-stop").disabled = true;
-}
-
-async function switchFacing() {
-  facingMode = facingMode === "environment" ? "user" : "environment";
-  $("mob-facing-badge").textContent = facingMode === "environment" ? "Rear" : "Front";
-  if (cameraActive) {
-    await startMobileCamera();
-  }
-}
-
-async function disconnectSession() {
-  disconnectedByUser = true;
-  stopCamera();
-  stopPolling();
-  if (sessionId && mobileToken) {
-    await sendSignal("disconnect", { by: "mobile" });
-    await fetch(`/api/remote-camera/sessions/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(mobileToken)}`, {
-      method: "DELETE",
-    }).catch(() => {});
-  }
-  if (ws) { try { ws.close(); } catch (_e) {} ws = null; }
-  setBadges("Disconnected", "badge-neutral", "Disconnected", "Stopped");
-  showInfo("Disconnected and camera released.");
 }
 
 async function claimAndConnect() {
@@ -381,14 +562,16 @@ async function claimAndConnect() {
   });
   if (!res.ok) {
     showErr(res.data.detail || "Could not pair with this PC session. Scan a fresh QR code.");
-    setBadges("Error", "badge-danger", "Pairing failed", "Stopped");
+    setBadges("Disconnected", "badge-danger", "Pairing failed", "Stopped");
     return false;
   }
+  unpairedByUser = false;
   iceServers = res.data.ice_servers || iceServers;
   $("mob-pair-card").classList.add("hidden");
   $("mob-cam-card").classList.remove("hidden");
-  $("mob-session-desc").textContent = `Paired${pairingCode ? ` (${pairingCode})` : ""} — video only, never recorded.`;
-  setBadges("Paired", "badge-indigo", "Connected to PC", "Tap Start Mobile Camera");
+  $("mob-session-desc").textContent = `Paired${pairingCode ? ` (${pairingCode})` : ""} — stays paired until you unpair.`;
+  setBadges("Connected", "badge-indigo", "Paired to PC", "Tap Start Camera");
+  startHeartbeat();
   connectSignaling();
   return true;
 }
@@ -419,26 +602,39 @@ function init() {
 
   $("btn-mob-pair").addEventListener("click", pairByCode);
   $("btn-mob-start").addEventListener("click", startMobileCamera);
-  $("btn-mob-stop").addEventListener("click", () => {
-    stopCamera();
-    sendSignal("status", { state: "paired" });
-    setBadges("Paired", "badge-indigo", "Paired", "Paused");
-  });
+  $("btn-mob-stop").addEventListener("click", () => stopStreaming({ userInitiated: true }));
   $("btn-mob-switch").addEventListener("click", switchFacing);
-  $("btn-mob-disconnect").addEventListener("click", disconnectSession);
+  $("btn-mob-disconnect").addEventListener("click", unpairDevice);
 
-  // Release camera gracefully when closing or leaving page
+  // Re-acquire Wake Lock & attempt auto-recovery when returning to tab or regaining Wi-Fi
   window.addEventListener("visibilitychange", () => {
-    if (document.hidden && cameraActive) {
-      sendSignal("status", { state: "interrupted" });
-    } else if (!document.hidden && cameraActive) {
-      sendSignal("status", { state: "streaming" });
+    if (document.hidden && cameraActive && !stoppedByUser) {
+      sendSignal("status", { state: "reconnecting" });
+    } else if (!document.hidden && cameraActive && !stoppedByUser) {
+      acquireWakeLock();
+      if (!pc || pc.connectionState !== "connected") {
+        scheduleAutoReconnect("tab resumed");
+      } else {
+        sendSignal("status", { state: "streaming", facing: facingMode });
+      }
+    }
+  });
+  window.addEventListener("online", () => {
+    if (cameraActive && !stoppedByUser && !unpairedByUser) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) connectSignaling();
+      scheduleAutoReconnect("network restored");
+    }
+  });
+  window.addEventListener("offline", () => {
+    if (cameraActive && !stoppedByUser) {
+      setBadges("Reconnecting", "badge-warn", "Paired", "Wi-Fi offline — waiting…");
     }
   });
   window.addEventListener("pagehide", () => {
-    if (cameraActive) {
-      stopCamera();
-      sendSignal("status", { state: "disconnected" });
+    releaseWakeLock();
+    // Do NOT delete the pairing session on accidental tab reload/sleep — only on Unpair!
+    if (cameraActive && !stoppedByUser) {
+      sendSignal("status", { state: "reconnecting" });
     }
   });
 

@@ -240,7 +240,7 @@ class ImportModelRequest(BaseModel):
 class RemoteSignalRequest(BaseModel):
     role: Literal["pc", "mobile"]
     token: str = Field(..., min_length=6, max_length=128)
-    type: Literal["offer", "answer", "ice", "status", "disconnect", "retry"]
+    type: Literal["offer", "answer", "ice", "status", "stop_stream", "disconnect", "retry"]
     payload: dict | list | str | None = None
 
 
