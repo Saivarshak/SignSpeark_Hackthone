@@ -304,7 +304,7 @@ function createPeerConnection() {
     if (cs === "connected" || ice === "connected" || ice === "completed") {
       cancelAutoReconnect();
       reconnectAttempts = 0;
-      setBadges("Connected", "badge-success", "Paired", "Connected");
+      setBadges("Live", "badge-success", "Paired", "Live");
       sendSignal("status", { state: "streaming", facing: facingMode });
       showInfo("");
       showErr("");
@@ -315,7 +315,7 @@ function createPeerConnection() {
     if (cs === "failed" || ice === "failed") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
-        setBadges("Connection failed", "badge-danger", "Paired", "Retrying…");
+        setBadges("Reconnecting", "badge-danger", "Paired", "Retrying…");
         showErr("Connection failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
         scheduleAutoReconnect("ICE failed");
       }
@@ -324,6 +324,7 @@ function createPeerConnection() {
     if (cs === "disconnected" || ice === "disconnected") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
+        setBadges("Reconnecting", "badge-warn", "Paired", "Reconnecting…");
         scheduleAutoReconnect("network blip");
       }
       return;
@@ -486,7 +487,7 @@ async function startOffer() {
   }
 }
 
-async function startMobileCamera() {
+async function startMobileCamera({ autoInitiated = false } = {}) {
   showErr("");
   showInfo("");
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -496,8 +497,8 @@ async function startMobileCamera() {
   stoppedByUser = false;
   cancelAutoReconnect();
 
-  sendSignal("status", { state: "permission_required" });
-  setBadges("Reconnecting", "badge-info", "Paired", "Requesting camera…");
+  sendSignal("status", { state: "connecting" });
+  setBadges("Connecting", "badge-info", "Paired", "Opening camera…");
 
   let newStream = null;
   try {
@@ -505,6 +506,12 @@ async function startMobileCamera() {
     newStream = await openCameraStream(facingMode);
     localStream = newStream;
   } catch (err) {
+    if (autoInitiated && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+      setBadges("Paired", "badge-indigo", "Paired", "Tap Start Camera");
+      showInfo("Paired to PC! Tap Start Camera below to grant camera permission and stream live video.");
+      sendSignal("status", { state: "paired" });
+      return;
+    }
     let msg = `Could not start camera: ${err.message || err}`;
     if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
       msg = "Camera permission denied. Allow camera access in browser settings and tap Start Camera.";
@@ -514,7 +521,7 @@ async function startMobileCamera() {
       msg = "Camera is in use by another app. Close other camera apps and retry.";
     }
     showErr(msg);
-    setBadges("Disconnected", "badge-warn", "Paired", "Camera blocked");
+    setBadges("Paired", "badge-warn", "Paired", "Camera blocked");
     sendSignal("status", { state: "permission_required" });
     return;
   }
@@ -702,9 +709,16 @@ async function claimAndConnect() {
   $("mob-pair-card").classList.add("hidden");
   $("mob-cam-card").classList.remove("hidden");
   $("mob-session-desc").textContent = `Paired${pairingCode ? ` (${pairingCode})` : ""} — stays paired until you unpair.`;
-  setBadges("Connected", "badge-indigo", "Paired to PC", "Tap Start Camera");
+  setBadges("Paired", "badge-indigo", "Paired", "Starting camera…");
   startHeartbeat();
   connectSignaling();
+  // Attempt to start streaming automatically after successful pairing; if mobile browser
+  // requires a tap for camera permission, falls back gracefully to the Start Camera button.
+  setTimeout(() => {
+    if (!unpairedByUser && !stoppedByUser && !cameraActive) {
+      startMobileCamera({ autoInitiated: true });
+    }
+  }, 250);
   return true;
 }
 

@@ -12,23 +12,25 @@
  */
 
 const STATE_LABELS = {
-  waiting: "Waiting for mobile connection",
-  paired: "Connecting",
-  permission_required: "Camera permission required",
-  streaming: "Connected",
-  switching_camera: "Switching camera",
+  waiting: "Waiting for Mobile",
+  paired: "Paired",
+  connecting: "Connecting",
+  permission_required: "Connecting",
+  streaming: "Live",
+  switching_camera: "Switching Camera",
   reconnecting: "Reconnecting",
   interrupted: "Reconnecting",
-  stopped_by_user: "Stopped by User",
-  disconnected: "Connection failed",
-  unpaired: "Unpaired",
-  expired: "Unpaired",
+  stopped_by_user: "Disconnected",
+  disconnected: "Disconnected",
+  unpaired: "Disconnected",
+  expired: "Disconnected",
 };
 
 export class RemoteMobileCameraClient {
-  constructor({ onState, onStream, onStreamEnded }) {
+  constructor({ onState, onStream, onVideoReady, onStreamEnded }) {
     this.onState = onState || (() => {});
     this.onStream = onStream || (() => {});
+    this.onVideoReady = onVideoReady || (() => {});
     this.onStreamEnded = onStreamEnded || (() => {});
 
     this.session = null;
@@ -41,17 +43,23 @@ export class RemoteMobileCameraClient {
     this.pollIntervalMs = 700;
     this.heartbeatTimer = null;
     this.autoRetryTimer = null;
+    this.videoReadyTimer = null;
     this.offerInFlight = false;
     this.lastSeq = 0;
     this.closed = false;
     this.stoppedByUser = false;
     this.remoteStream = null;
+    this.boundVideoEl = null;
+    this.videoEventCleanup = null;
+    this.currentFacing = null;
+    this.hasDecodedFrame = false;
     this.freezeTimer = null;
     this.lastVideoTime = -1;
     this.stallTicks = 0;
+    this.noFrameTicks = 0;
     this._onlineHandler = () => {
       if (!this.closed && !this.stoppedByUser && this.session) {
-        this.emitState("reconnecting", "Reconnecting");
+        this.emitState("reconnecting", STATE_LABELS.reconnecting);
         this.retryConnection();
       }
     };
@@ -240,12 +248,121 @@ export class RemoteMobileCameraClient {
     }, 2800);
   }
 
+  _isVideoReady(videoEl = this.boundVideoEl) {
+    return Boolean(videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0);
+  }
+
+  _clearVideoReadyTimer() {
+    if (this.videoReadyTimer) {
+      clearTimeout(this.videoReadyTimer);
+      this.videoReadyTimer = null;
+    }
+  }
+
+  _startVideoReadyTimer() {
+    this._clearVideoReadyTimer();
+    this.videoReadyTimer = setTimeout(async () => {
+      if (this.closed || this.stoppedByUser || !this.remoteStream) return;
+      if (this._isVideoReady()) return;
+
+      let detail = "Paired with your phone, but live video frames have not arrived yet.";
+      if (this.pc && typeof this.pc.getStats === "function") {
+        try {
+          const stats = await this.pc.getStats();
+          let bytesReceived = 0;
+          stats.forEach((r) => {
+            if (r.type === "inbound-rtp" && r.kind === "video") {
+              bytesReceived = Math.max(bytesReceived, Number(r.bytesReceived) || 0);
+            }
+          });
+          if (bytesReceived === 0) {
+            detail =
+              "No video packets received from the phone (ICE: " +
+              (this.pc.iceConnectionState || "unknown") +
+              "). Confirm both devices share the same Wi-Fi, allow camera access on the phone, or configure TURN relay if behind a strict firewall.";
+          } else {
+            detail = "Video packets are arriving, but the browser has not decoded the first frame yet. Retrying playback…";
+          }
+        } catch (_e) {}
+      }
+      if (this.boundVideoEl && this.boundVideoEl.srcObject === this.remoteStream) {
+        this.boundVideoEl.play().catch(() => {});
+      }
+      this.emitState("reconnecting", STATE_LABELS.reconnecting, { error: detail, facing: this.currentFacing });
+      this._scheduleAutoRetry();
+    }, 9000);
+  }
+
+  attachVideoElement(videoEl) {
+    if (this.videoEventCleanup) {
+      this.videoEventCleanup();
+      this.videoEventCleanup = null;
+    }
+    this.boundVideoEl = videoEl;
+    if (!videoEl) return;
+
+    const markLiveIfReady = () => {
+      if (this.closed || this.stoppedByUser) return;
+      if (this._isVideoReady(videoEl)) {
+        this.hasDecodedFrame = true;
+        this.noFrameTicks = 0;
+        this.stallTicks = 0;
+        this._clearVideoReadyTimer();
+        if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+        this.emitState("streaming", STATE_LABELS.streaming, { facing: this.currentFacing });
+        this.onVideoReady(videoEl, this.remoteStream, this.currentFacing);
+      }
+    };
+    const ensurePlay = () => {
+      if (this.closed || this.stoppedByUser) return;
+      videoEl.play().then(markLiveIfReady).catch(() => {});
+      markLiveIfReady();
+    };
+
+    const listeners = [
+      ["loadedmetadata", ensurePlay],
+      ["loadeddata", markLiveIfReady],
+      ["canplay", ensurePlay],
+      ["playing", markLiveIfReady],
+      ["resize", markLiveIfReady],
+    ];
+    for (const [evName, fn] of listeners) {
+      videoEl.addEventListener(evName, fn);
+    }
+
+    const track = this.remoteStream && this.remoteStream.getVideoTracks()[0];
+    if (track) {
+      track.onunmute = ensurePlay;
+      track.onended = () => {
+        if (!this.closed && !this.stoppedByUser) {
+          this.emitState("reconnecting", STATE_LABELS.reconnecting, { facing: this.currentFacing });
+          this._scheduleAutoRetry();
+        }
+      };
+    }
+
+    this.videoEventCleanup = () => {
+      for (const [evName, fn] of listeners) {
+        videoEl.removeEventListener(evName, fn);
+      }
+      if (track) {
+        track.onunmute = null;
+        track.onended = null;
+      }
+    };
+
+    ensurePlay();
+    this._startVideoReadyTimer();
+  }
+
   _createPeerConnection() {
     if (this.pc) {
       try { this.pc.onconnectionstatechange = null; this.pc.oniceconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
       this.pc = null;
     }
     this.pendingIceCandidates = [];
+    this.hasDecodedFrame = false;
+    this.noFrameTicks = 0;
     const iceServers = (this.session && this.session.ice_servers) || [
       { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
     ];
@@ -259,8 +376,10 @@ export class RemoteMobileCameraClient {
       const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
       this.remoteStream = stream;
       this.stoppedByUser = false;
-      this.emitState("streaming", "Connected");
+      // Do NOT falsely claim "Live" here — `ontrack` fires BEFORE ICE connects or frames decode!
+      this.emitState("connecting", STATE_LABELS.connecting, { facing: this.currentFacing });
       this.onStream(stream);
+      this._startVideoReadyTimer();
     };
 
     const syncCombinedState = () => {
@@ -268,16 +387,24 @@ export class RemoteMobileCameraClient {
       const cs = this.pc.connectionState;
       const ice = this.pc.iceConnectionState;
       if (cs === "connected" || ice === "connected" || ice === "completed") {
-        if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
         if (this.usePolling && this.pollIntervalMs !== 2500) this._startPolling(2500);
-        this.emitState("streaming", "Connected");
+        if (this._isVideoReady()) {
+          if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
+          this._clearVideoReadyTimer();
+          this.emitState("streaming", STATE_LABELS.streaming, { facing: this.currentFacing });
+        } else {
+          // ICE succeeded — wait for the first decoded video frame before showing "Live"
+          this.emitState("connecting", STATE_LABELS.connecting, { facing: this.currentFacing });
+          this._startVideoReadyTimer();
+        }
         return;
       }
       if (cs === "failed" || ice === "failed") {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
-          this.emitState("reconnecting", "Connection failed", {
-            error: "WebRTC stream failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).",
+          this.emitState("reconnecting", STATE_LABELS.reconnecting, {
+            error: "WebRTC connection failed — retrying automatically. Confirm both devices share the same Wi-Fi (or configure TURN relay).",
+            facing: this.currentFacing,
           });
           this._scheduleAutoRetry();
         }
@@ -286,13 +413,13 @@ export class RemoteMobileCameraClient {
       if (cs === "disconnected" || ice === "disconnected") {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
-          this.emitState("reconnecting", "Reconnecting");
+          this.emitState("reconnecting", STATE_LABELS.reconnecting, { facing: this.currentFacing });
           this._scheduleAutoRetry();
         }
         return;
       }
       if ((cs === "connecting" || ice === "checking") && !this.stoppedByUser) {
-        this.emitState("paired", "Connecting");
+        this.emitState("connecting", STATE_LABELS.connecting, { facing: this.currentFacing });
       }
     };
 
@@ -321,7 +448,7 @@ export class RemoteMobileCameraClient {
         const answer = await conn.createAnswer();
         await conn.setLocalDescription(answer);
         await this._sendSignal("answer", conn.localDescription.toJSON());
-        this.emitState("paired", "Connecting");
+        this.emitState("connecting", STATE_LABELS.connecting, { facing: this.currentFacing });
       } finally {
         this.offerInFlight = false;
       }
@@ -336,21 +463,33 @@ export class RemoteMobileCameraClient {
       } catch (_e) {}
     } else if (type === "status" && payload && payload.state) {
       const code = payload.state;
+      if (payload.facing === "user" || payload.facing === "environment") {
+        this.currentFacing = payload.facing;
+      }
       if (code === "switching_camera") {
         // NEVER tear down video or recognizer during camera switch!
         this.stallTicks = 0;
-        this.emitState("switching_camera", "Switching Camera", { facing: payload.facing });
+        this.noFrameTicks = 0;
+        this.emitState("switching_camera", STATE_LABELS.switching_camera, { facing: this.currentFacing });
+        return;
+      }
+      if (code === "streaming") {
+        if (this._isVideoReady()) {
+          this.emitState("streaming", STATE_LABELS.streaming, { facing: this.currentFacing });
+        } else {
+          this.emitState("connecting", STATE_LABELS.connecting, { facing: this.currentFacing });
+        }
         return;
       }
       if (code === "stopped_by_user") {
         this.stoppedByUser = true;
         this._teardownMedia();
-        this.emitState("stopped_by_user", "Stopped by User");
+        this.emitState("stopped_by_user", STATE_LABELS.stopped_by_user);
         this.onStreamEnded("stopped_by_user");
         return;
       }
       if (code === "reconnecting" || code === "interrupted") {
-        if (!this.stoppedByUser) this.emitState("reconnecting", "Reconnecting");
+        if (!this.stoppedByUser) this.emitState("reconnecting", STATE_LABELS.reconnecting, { facing: this.currentFacing });
         return;
       }
       if (code === "disconnected") {
@@ -359,11 +498,11 @@ export class RemoteMobileCameraClient {
         this.onStreamEnded("disconnected");
         return;
       }
-      this.emitState(code, STATE_LABELS[code] || code, { facing: payload.facing });
+      this.emitState(code, STATE_LABELS[code] || code, { facing: this.currentFacing });
     } else if (type === "stop_stream") {
       this.stoppedByUser = true;
       this._teardownMedia();
-      this.emitState("stopped_by_user", "Stopped by User");
+      this.emitState("stopped_by_user", STATE_LABELS.stopped_by_user);
       this.onStreamEnded("stopped_by_user");
     } else if (type === "disconnect") {
       this._teardownMedia();
@@ -376,21 +515,35 @@ export class RemoteMobileCameraClient {
     this.stopFreezeWatchdog();
     this.lastVideoTime = -1;
     this.stallTicks = 0;
+    this.noFrameTicks = 0;
     this.freezeTimer = setInterval(() => {
       if (!this.remoteStream || !videoEl || this.stoppedByUser) return;
-      if (videoEl.readyState >= 2) {
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        this.noFrameTicks = 0;
         if (videoEl.currentTime === this.lastVideoTime) {
           this.stallTicks += 1;
           if (this.stallTicks >= 4) {
-            this.emitState("reconnecting", "Reconnecting");
+            this.emitState("reconnecting", STATE_LABELS.reconnecting, { facing: this.currentFacing });
             this._scheduleAutoRetry();
           }
         } else {
-          if (this.stallTicks >= 4) {
-            this.emitState("streaming", "Connected");
+          if (this.stallTicks >= 4 || !this.hasDecodedFrame) {
+            this.hasDecodedFrame = true;
+            this.emitState("streaming", STATE_LABELS.streaming, { facing: this.currentFacing });
           }
           this.stallTicks = 0;
           this.lastVideoTime = videoEl.currentTime;
+        }
+      } else {
+        // Track attached but NO decoded frame yet — do not silently sit in a black box!
+        this.noFrameTicks += 1;
+        if (this.noFrameTicks >= 6) {
+          this.noFrameTicks = 0;
+          this.emitState("reconnecting", STATE_LABELS.reconnecting, {
+            error: "Waiting for live video frames from mobile phone. Check phone camera permission, shared Wi-Fi, or TURN relay.",
+            facing: this.currentFacing,
+          });
+          this._scheduleAutoRetry();
         }
       }
     }, 1500);
@@ -425,6 +578,13 @@ export class RemoteMobileCameraClient {
 
   _teardownMedia() {
     this.stopFreezeWatchdog();
+    this._clearVideoReadyTimer();
+    if (this.videoEventCleanup) {
+      this.videoEventCleanup();
+      this.videoEventCleanup = null;
+    }
+    this.hasDecodedFrame = false;
+    this.noFrameTicks = 0;
     this.pendingIceCandidates = [];
     if (this.pc) {
       try { this.pc.onconnectionstatechange = null; this.pc.oniceconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
