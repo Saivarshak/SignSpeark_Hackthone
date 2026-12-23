@@ -14,6 +14,7 @@ env/
 
 # Environment variables
 .env
+.env*.local
 
 # Generated local datasets, trained models, and evaluation reports
 # Keep only the compact runtime seed DB, MediaPipe task asset, and active 24-class model for deployment
@@ -39,3 +40,4 @@ Thumbs.db
 *.log
 
 .venv_backup/
+.vercel

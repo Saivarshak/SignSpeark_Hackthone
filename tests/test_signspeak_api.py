@@ -800,6 +800,17 @@ def test_remote_camera_separate_code_ttl_and_atomic_redis_queues():
     assert [e["type"] for e in pc_ev["events"]] == ["status", "offer", "ice"]
     assert [e["type"] for e in mob_ev["events"]] == ["answer"]
 
+    # Claimed short 6-char pairing code is revoked so strangers cannot hijack an active session
+    assert mgr.lookup_by_code(sess.pairing_code) is None
+
+    # Expired session keepalive must fail rather than resurrecting the session in Redis
+    reloaded.expires_at = time.time() - 5
+    try:
+        mgr.keepalive(reloaded, "mobile", reloaded.mobile_token)
+        raise AssertionError("keepalive must reject an expired session")
+    except ValueError:
+        pass
+
     # Multiple concurrent sessions remain strictly isolated
     sess_b = mgr.create_session()
     assert sess_b.session_id != sess.session_id
@@ -807,3 +818,67 @@ def test_remote_camera_separate_code_ttl_and_atomic_redis_queues():
     assert mgr.verify_token(reloaded, "mobile", sess_b.mobile_token) is False
     b_ev = mgr.poll_signals(sess_b, "pc", sess_b.pc_token, after_seq=0)
     assert b_ev["events"] == []
+
+
+def test_remote_camera_health_switch_signal_cold_start_and_503_handling(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.main import create_app
+    from backend.remote_camera import RemoteStoreError
+
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        upstash_redis_rest_url="",
+        upstash_redis_rest_token="",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 1. Health reports remote_camera metadata with zero secrets
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    rc = health.json()["remote_camera"]
+    assert rc["shared_store_enabled"] is False
+    assert rc["code_ttl_seconds"] == 900
+    assert rc["session_ttl_seconds"] == 86400
+    assert "token" not in str(rc).lower()
+
+    # 2. Session creation + claim revokes by-code lookup + switch_camera signal works
+    created = client.post("/api/remote-camera/sessions")
+    assert created.status_code == 201
+    sess = created.json()
+    assert sess["qr_svg_data_url"].startswith("data:image/svg+xml;base64,")
+    assert sess["code_expires_at"] < sess["expires_at"]
+    sid = sess["session_id"]
+    pc_tok = sess["pc_token"]
+    mob_tok = sess["mobile_token"]
+    code = sess["pairing_code"]
+
+    assert client.get(f"/api/remote-camera/sessions/by-code/{code}").status_code == 200
+    assert client.post(f"/api/remote-camera/sessions/{sid}/claim", json={"token": mob_tok}).status_code == 200
+    # Short code revoked after claim; secret mobile_token stays valid for reconnects
+    assert client.get(f"/api/remote-camera/sessions/by-code/{code}").status_code == 404
+    assert client.post(f"/api/remote-camera/sessions/{sid}/claim", json={"token": mob_tok}).status_code == 200
+
+    sw = client.post(
+        f"/api/remote-camera/sessions/{sid}/signal",
+        json={"role": "pc", "token": pc_tok, "type": "switch_camera", "payload": {"by": "pc"}},
+    )
+    assert sw.status_code == 200
+    polled = client.get(f"/api/remote-camera/sessions/{sid}/signal?role=mobile&token={mob_tok}&after=0").json()
+    assert [e["type"] for e in polled["events"]] == ["switch_camera"]
+
+    # 3. Simulated Redis outage returns clean HTTP 503 JSON instead of raw 500
+    class BrokenRedis:
+        def get_json(self, _k):
+            raise RemoteStoreError("timeout")
+        def set_json(self, *_a):
+            raise RemoteStoreError("timeout")
+        def set_str(self, *_a):
+            raise RemoteStoreError("timeout")
+
+    app.state.remote_cam._redis = BrokenRedis()
+    r503 = client.post("/api/remote-camera/sessions")
+    assert r503.status_code == 503
+    assert "redis" in r503.json()["detail"].lower()

@@ -22,6 +22,7 @@ let iceServers = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.
 let ws = null;
 let usePolling = false;
 let pollTimer = null;
+let pollInFlight = false;
 let pollIntervalMs = 700;
 let heartbeatTimer = null;
 let reconnectTimer = null;
@@ -103,8 +104,12 @@ async function releaseWakeLock() {
 async function sendSignal(type, payload = {}) {
   if (!sessionId || !mobileToken || unpairedByUser) return;
   if (ws && ws.readyState === WebSocket.OPEN && !usePolling) {
-    ws.send(JSON.stringify({ type, payload }));
-    return;
+    try {
+      ws.send(JSON.stringify({ type, payload }));
+      return;
+    } catch (_e) {
+      // Fall through to HTTP POST signaling if socket closed mid-send
+    }
   }
   await apiJson(`/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal`, {
     method: "POST",
@@ -131,31 +136,49 @@ function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
 
+function isPeerLive() {
+  if (!pc) return false;
+  const cs = pc.connectionState;
+  const ice = pc.iceConnectionState;
+  return cs === "connected" || ice === "connected" || ice === "completed";
+}
+
+function isPeerConnectingOrLive() {
+  if (!pc) return false;
+  const cs = pc.connectionState;
+  const ice = pc.iceConnectionState;
+  return isPeerLive() || cs === "connecting" || ice === "checking";
+}
+
 function startPolling(intervalMs = 700) {
   stopPolling();
   usePolling = true;
   pollIntervalMs = intervalMs;
   pollTimer = setInterval(async () => {
-    if (!sessionId || !mobileToken || unpairedByUser) return;
-    const res = await apiJson(
-      `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal?role=mobile&token=${encodeURIComponent(mobileToken)}&after=${lastSeq}`
-    ).catch(() => ({ ok: false, data: {} }));
-    if (!res.ok) return;
-    const serverShared = Boolean(res.data.shared_store_enabled || sharedStoreEnabled);
-    if (res.data.status && res.data.status.state === "expired") {
-      // CRITICAL: On Vercel without shared Redis, a cold serverless container does NOT
-      // mean the session expired — NEVER kill an active live WebRTC P2P stream!
-      const p2pLive = Boolean(pc && (pc.connectionState === "connected" || pc.connectionState === "connecting"));
-      if (p2pLive || !serverShared) {
+    if (!sessionId || !mobileToken || unpairedByUser || pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const res = await apiJson(
+        `/api/remote-camera/sessions/${encodeURIComponent(sessionId)}/signal?role=mobile&token=${encodeURIComponent(mobileToken)}&after=${lastSeq}`
+      ).catch(() => ({ ok: false, data: {} }));
+      if (!res.ok) return;
+      const serverShared = Boolean(res.data.shared_store_enabled || sharedStoreEnabled);
+      if (res.data.status && res.data.status.state === "expired") {
+        // CRITICAL: On Vercel without shared Redis, a cold serverless container does NOT
+        // mean the session expired — NEVER kill an active live WebRTC P2P stream!
+        if (isPeerConnectingOrLive() || !serverShared) {
+          return;
+        }
+        handleExpired();
         return;
       }
-      handleExpired();
-      return;
-    }
-    const events = res.data.events || [];
-    lastSeq = res.data.latest_seq || lastSeq;
-    for (const ev of events) {
-      await handleSignal(ev.type, ev.payload);
+      const events = res.data.events || [];
+      lastSeq = Math.max(lastSeq, Number(res.data.latest_seq) || 0);
+      for (const ev of events) {
+        await handleSignal(ev.type, ev.payload);
+      }
+    } finally {
+      pollInFlight = false;
     }
   }, pollIntervalMs);
 }
@@ -274,8 +297,11 @@ function createPeerConnection() {
     if (ev.candidate) sendSignal("ice", ev.candidate.toJSON());
   };
 
-  const handleState = (st) => {
-    if (st === "connected" || st === "completed") {
+  const syncCombinedState = () => {
+    if (!pc) return;
+    const cs = pc.connectionState;
+    const ice = pc.iceConnectionState;
+    if (cs === "connected" || ice === "connected" || ice === "completed") {
       cancelAutoReconnect();
       reconnectAttempts = 0;
       setBadges("Connected", "badge-success", "Paired", "Connected");
@@ -284,25 +310,31 @@ function createPeerConnection() {
       showErr("");
       if (usePolling && pollIntervalMs !== 2500) startPolling(2500);
       startAdaptiveQualityMonitor();
-    } else if (st === "connecting" || st === "checking") {
-      if (!switchingCamera) setBadges("Connecting", "badge-info", "Paired", "Connecting…");
-    } else if (st === "disconnected") {
-      if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
-        if (usePolling && pollIntervalMs !== 700) startPolling(700);
-        scheduleAutoReconnect("network blip");
-      }
-    } else if (st === "failed") {
+      return;
+    }
+    if (cs === "failed" || ice === "failed") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
         setBadges("Connection failed", "badge-danger", "Paired", "Retrying…");
         showErr("Connection failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
         scheduleAutoReconnect("ICE failed");
       }
+      return;
+    }
+    if (cs === "disconnected" || ice === "disconnected") {
+      if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
+        if (usePolling && pollIntervalMs !== 700) startPolling(700);
+        scheduleAutoReconnect("network blip");
+      }
+      return;
+    }
+    if ((cs === "connecting" || ice === "checking") && !switchingCamera) {
+      setBadges("Connecting", "badge-info", "Paired", "Connecting…");
     }
   };
 
-  pc.onconnectionstatechange = () => { if (pc) handleState(pc.connectionState); };
-  pc.oniceconnectionstatechange = () => { if (pc) handleState(pc.iceConnectionState); };
+  pc.onconnectionstatechange = syncCombinedState;
+  pc.oniceconnectionstatechange = syncCombinedState;
   return pc;
 }
 
@@ -329,7 +361,7 @@ async function applyAdaptiveVideoParams(sender) {
 function startAdaptiveQualityMonitor() {
   if (statsTimer) clearInterval(statsTimer);
   statsTimer = setInterval(async () => {
-    if (!pc || !localStream || pc.connectionState !== "connected") return;
+    if (!pc || !localStream || !isPeerLive()) return;
     try {
       const stats = await pc.getStats();
       stats.forEach((report) => {
@@ -344,7 +376,11 @@ function startAdaptiveQualityMonitor() {
   }, 1500);
 }
 
-async function openCameraStream(targetFacing) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function openCameraStream(targetFacing, retryOnBusy = true) {
   const baseVideo = {
     width: { ideal: 640, max: 960 },
     height: { ideal: 480, max: 720 },
@@ -357,6 +393,11 @@ async function openCameraStream(targetFacing) {
       audio: false,
     });
   } catch (err) {
+    // 1b. Android Chrome sometimes throws NotReadableError while releasing previous lens
+    if (retryOnBusy && err.name === "NotReadableError") {
+      await sleep(220);
+      return openCameraStream(targetFacing, false);
+    }
     // 2. Fallback: enumerate videoinput devices and match front/rear label
     if (navigator.mediaDevices.enumerateDevices) {
       try {
@@ -413,19 +454,33 @@ function updateLocalPreview(stream, isFront) {
   $("mob-facing-badge").textContent = isFront ? "Front" : "Rear";
 }
 
+async function ensureLiveLocalTrack() {
+  const existing = localStream && localStream.getVideoTracks()[0];
+  if (existing && existing.readyState === "live") return existing;
+  releaseLocalTracks();
+  const stream = await openCameraStream(facingMode);
+  localStream = stream;
+  const track = stream.getVideoTracks()[0];
+  if (track) {
+    updateLocalPreview(stream, facingMode === "user");
+    attachTrackEndedGuard(track);
+  }
+  return track || null;
+}
+
 async function startOffer() {
-  if (!localStream || stoppedByUser || unpairedByUser || offerInFlight) return;
+  if (stoppedByUser || unpairedByUser || offerInFlight) return;
   offerInFlight = true;
   try {
-    const conn = createPeerConnection();
-    const track = localStream.getVideoTracks()[0];
+    const track = await ensureLiveLocalTrack();
     if (!track) return;
+    const conn = createPeerConnection();
     activeVideoSender = conn.addTrack(track, localStream);
     await applyAdaptiveVideoParams(activeVideoSender);
     const offer = await conn.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
     await conn.setLocalDescription(offer);
     await sendSignal("offer", conn.localDescription.toJSON());
-    setBadges("Reconnecting", "badge-info", "Paired", "Sending video…");
+    setBadges("Connecting", "badge-info", "Paired", "Connecting…");
   } finally {
     offerInFlight = false;
   }
@@ -473,7 +528,7 @@ async function startMobileCamera() {
   await startOffer();
 }
 
-function stopStreaming({ userInitiated = true } = {}) {
+function stopStreaming({ userInitiated = true, notify = true } = {}) {
   cameraActive = false;
   switchingCamera = false;
   if (userInitiated) stoppedByUser = true;
@@ -499,7 +554,7 @@ function stopStreaming({ userInitiated = true } = {}) {
 
   if (userInitiated) {
     setBadges("Stopped by User", "badge-neutral", "Still paired", "Stopped by User");
-    sendSignal("stop_stream", { by: "mobile" });
+    if (notify) sendSignal("stop_stream", { by: "mobile" });
   }
 }
 
@@ -520,6 +575,8 @@ async function switchFacing() {
   try {
     // 1. Release previous camera track cleanly FIRST (Android/iOS often block opening both lenses at once)
     releaseLocalTracks();
+    // Brief settle delay lets mobile camera HAL release the rear/front sensor reliably
+    await sleep(140);
 
     // 2. Open the requested lens (video only)
     const newStream = await openCameraStream(nextFacing);
@@ -587,10 +644,13 @@ async function unpairDevice() {
 
 async function handleSignal(type, payload) {
   if (type === "answer" && pc && payload) {
+    if (pc.signalingState !== "have-local-offer") return;
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(payload));
       await flushPendingIceCandidates();
-    } catch (_e) {}
+    } catch (_e) {
+      scheduleAutoReconnect("SDP retry");
+    }
   } else if (type === "ice" && payload) {
     if (!pc || !pc.remoteDescription) {
       pendingIceCandidates.push(payload);
@@ -600,19 +660,23 @@ async function handleSignal(type, payload) {
     try {
       await pc.addIceCandidate(new RTCIceCandidate(payload));
     } catch (_e) {}
+  } else if (type === "switch_camera") {
+    if (cameraActive && !stoppedByUser && !unpairedByUser) {
+      await switchFacing();
+    }
   } else if (type === "retry") {
-    if (!stoppedByUser && !unpairedByUser && cameraActive && localStream) {
+    if (!stoppedByUser && !unpairedByUser && cameraActive) {
       await startOffer();
     }
   } else if (type === "stop_stream") {
-    stopStreaming({ userInitiated: true });
+    stopStreaming({ userInitiated: true, notify: false });
     showInfo("Streaming stopped from PC. Tap Start Camera anytime to resume — still paired.");
   } else if (type === "disconnect") {
     unpairedByUser = true;
-    stopStreaming({ userInitiated: false });
+    stopStreaming({ userInitiated: false, notify: false });
     stopPolling();
     stopHeartbeat();
-    setBadges("Disconnected", "badge-neutral", "Unpaired by PC", "Stopped by User");
+    setBadges("Unpaired", "badge-neutral", "Unpaired by PC", "Stopped by User");
     showInfo("Unpaired by PC. Scan a new QR code on the PC to pair again.");
   }
 }
@@ -629,6 +693,9 @@ async function claimAndConnect() {
     return false;
   }
   unpairedByUser = false;
+  if (!pairingCode && res.data.status && res.data.status.pairing_code) {
+    pairingCode = res.data.status.pairing_code;
+  }
   iceServers = res.data.ice_servers || iceServers;
   isVercelServerless = Boolean(res.data.vercel_serverless);
   sharedStoreEnabled = Boolean(res.data.shared_store_enabled);
@@ -677,7 +744,8 @@ function init() {
       sendSignal("status", { state: "reconnecting" });
     } else if (!document.hidden && cameraActive && !stoppedByUser) {
       acquireWakeLock();
-      if (!pc || pc.connectionState !== "connected") {
+      const track = localStream && localStream.getVideoTracks()[0];
+      if (!track || track.readyState !== "live" || !isPeerLive()) {
         scheduleAutoReconnect("tab resumed");
       } else {
         sendSignal("status", { state: "streaming", facing: facingMode });

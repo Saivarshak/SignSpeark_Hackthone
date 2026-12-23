@@ -21,7 +21,7 @@ from backend.database import DatasetRepository, DuplicateRequestError
 from backend.dynamic_ml import DynamicModelManager, DynamicTrainingError
 from backend.ml import ModelManager, ModelTrainingError
 from backend.preprocessing import FEATURE_COUNT, NORMALIZATION_VERSION, PreprocessingError, preprocess_landmarks, validate_feature_vector
-from backend.remote_camera import RemoteCameraManager
+from backend.remote_camera import RemoteCameraManager, RemoteStoreError
 from backend.schemas import (
     AppSettingsUpdateRequest,
     ClearDatasetRequest,
@@ -50,6 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     dynamic_models = DynamicModelManager(cfg, repo)
     remote_cam = RemoteCameraManager(
         ttl_seconds=cfg.remote_session_ttl_sec,
+        code_ttl_seconds=cfg.remote_code_ttl_sec,
         redis_rest_url=cfg.upstash_redis_rest_url,
         redis_rest_token=cfg.upstash_redis_rest_token,
     )
@@ -125,6 +126,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "dynamic_model_status": dyn_st["status"],
             "dynamic_model_ready": dyn_st["ready"],
             "hand_landmarker_asset_present": cfg.hand_landmarker_task_path.exists(),
+            "remote_camera": {
+                "shared_store_enabled": remote_cam.shared_store_enabled,
+                "turn_configured": bool(cfg.turn_urls.strip()),
+                "vercel_serverless": cfg.is_vercel,
+                "code_ttl_seconds": remote_cam.code_ttl_seconds,
+                "session_ttl_seconds": remote_cam.ttl_seconds,
+            },
         }
 
     @app.get("/api/database/status", tags=["System"])
@@ -581,7 +589,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def create_remote_camera_session(request: Request):
         import base64
 
-        sess = remote_cam.create_session()
+        try:
+            sess = remote_cam.create_session()
+        except RemoteStoreError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Shared session store (Upstash Redis) temporarily unreachable. Retry shortly.",
+            ) from exc
         mobile_url, insecure_http = _build_mobile_pairing_url(request, sess.session_id, sess.mobile_token)
         host = mobile_url.split("://", 1)[-1].split("/", 1)[0].lower()
         is_loopback = host.startswith("127.0.0.1") or host.startswith("localhost")
@@ -611,13 +625,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "shared_store_enabled": remote_cam.shared_store_enabled,
             "is_loopback_url": is_loopback,
             "insecure_http": insecure_http,
-            "vercel_serverless": bool(cfg.data_dir.as_posix().startswith("/tmp/")),
+            "vercel_serverless": cfg.is_vercel,
             "status": sess.to_public_status("pc"),
         }
 
     @app.get("/api/remote-camera/sessions/{session_id}/qr.svg", tags=["Remote Camera"])
     def get_remote_camera_qr_svg(request: Request, session_id: str, token: str = Query(...)):
-        sess = remote_cam.get_session(session_id)
+        try:
+            sess = remote_cam.get_session(session_id)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         if sess is None:
             raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         if not remote_cam.verify_token(sess, "mobile", token):
@@ -631,7 +648,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/remote-camera/sessions/by-code/{code}", tags=["Remote Camera"])
     def lookup_remote_camera_by_code(code: str):
-        sess = remote_cam.lookup_by_code(code)
+        try:
+            sess = remote_cam.lookup_by_code(code)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         if sess is None or sess.is_expired:
             raise HTTPException(status_code=404, detail="Pairing code not found or expired.")
         return {
@@ -644,20 +664,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/remote-camera/sessions/{session_id}/claim", tags=["Remote Camera"])
     def claim_remote_camera_session(session_id: str, payload: RemoteClaimRequest):
-        sess = remote_cam.get_session(session_id)
-        if sess is None:
-            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         try:
+            sess = remote_cam.get_session(session_id)
+            if sess is None:
+                raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
             st = remote_cam.claim_mobile(sess, payload.token, allow_reconnect=True)
             return {
                 "ok": True,
                 "status": st,
                 "ice_servers": cfg.ice_servers,
                 "shared_store_enabled": remote_cam.shared_store_enabled,
-                "vercel_serverless": bool(cfg.data_dir.as_posix().startswith("/tmp/")),
+                "vercel_serverless": cfg.is_vercel,
             }
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store temporarily unavailable. Retry shortly.") from exc
         except ValueError as exc:
-            raise HTTPException(status_code=410, detail="Pairing session has expired.") from exc
+            msg = (
+                "Pairing code expired — click Pair Mobile Webcam on your PC for a fresh QR code."
+                if str(exc) == "code_expired"
+                else "Pairing session has expired."
+            )
+            raise HTTPException(status_code=410, detail=msg) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail="Unauthorized pairing token.") from exc
         except RuntimeError as exc:
@@ -665,7 +692,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/remote-camera/sessions/{session_id}/status", tags=["Remote Camera"])
     def get_remote_camera_status(session_id: str, role: str = Query(...), token: str = Query(...)):
-        sess = remote_cam.get_session(session_id)
+        try:
+            sess = remote_cam.get_session(session_id)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         if sess is None:
             return {"state": "expired", "session_id": session_id}
         if not remote_cam.verify_token(sess, role, token):
@@ -674,22 +704,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/remote-camera/sessions/{session_id}/keepalive", tags=["Remote Camera"])
     def keepalive_remote_camera_session(session_id: str, role: str = Query(...), token: str = Query(...)):
-        sess = remote_cam.get_session(session_id)
-        if sess is None:
-            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         try:
+            sess = remote_cam.get_session(session_id)
+            if sess is None:
+                raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
             return {"ok": True, "status": remote_cam.keepalive(sess, role, token)}
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=410, detail="Pairing session expired.") from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail="Invalid session token.") from exc
 
     @app.post("/api/remote-camera/sessions/{session_id}/signal", tags=["Remote Camera"])
     def post_remote_camera_signal(session_id: str, payload: RemoteSignalRequest):
-        sess = remote_cam.get_session(session_id)
-        if sess is None:
-            raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
         try:
+            sess = remote_cam.get_session(session_id)
+            if sess is None:
+                raise HTTPException(status_code=404, detail="Pairing session expired or not found.")
             ev = remote_cam.post_signal(sess, payload.role, payload.token, payload.type, payload.payload)
             return {"ok": True, "seq": ev["seq"]}
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         except ValueError as exc:
             raise HTTPException(status_code=410, detail="Pairing session expired.") from exc
         except PermissionError as exc:
@@ -702,16 +738,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token: str = Query(...),
         after: int = Query(default=0, ge=0),
     ):
-        sess = remote_cam.get_session(session_id)
-        if sess is None:
-            return {
-                "status": {"state": "expired", "session_id": session_id},
-                "events": [],
-                "latest_seq": after,
-                "shared_store_enabled": remote_cam.shared_store_enabled,
-            }
         try:
+            sess = remote_cam.get_session(session_id)
+            if sess is None:
+                return {
+                    "status": {"state": "expired", "session_id": session_id},
+                    "events": [],
+                    "latest_seq": after,
+                    "shared_store_enabled": remote_cam.shared_store_enabled,
+                }
             return remote_cam.poll_signals(sess, role, token, after_seq=after)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail="Invalid session token.") from exc
 
@@ -719,6 +757,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def close_remote_camera_session(session_id: str, token: str = Query(...)):
         try:
             return remote_cam.close_session(session_id, token)
+        except RemoteStoreError as exc:
+            raise HTTPException(status_code=503, detail="Shared session store unavailable.") from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Pairing session not found.") from exc
         except PermissionError as exc:

@@ -179,8 +179,14 @@ function navigateTo(page) {
     page !== "dataset";
 
   if (leavingCameraPage && cameraRunning) {
-    stopCamera();
-    toast("Camera stopped to release resources.");
+    if (cameraSource === "mobile" && remoteMobileClient) {
+      remoteMobileClient.stopStreamOnly();
+      stopCamera({ keepMobilePanel: true, keepRecognizerText: true });
+      toast("Mobile stream paused to release resources (still paired).");
+    } else {
+      stopCamera();
+      toast("Camera stopped to release resources.");
+    }
   }
   if (page !== "dataset" && capturing) stopBurstCapture();
 
@@ -400,11 +406,14 @@ async function ensureRemoteClient() {
       if ($("btn-mobile-retry")) {
         $("btn-mobile-retry").disabled = !["paired", "reconnecting", "interrupted", "stopped_by_user", "disconnected"].includes(code);
       }
+      if ($("btn-mobile-switch-lens")) {
+        $("btn-mobile-switch-lens").disabled = !["streaming", "reconnecting"].includes(code);
+      }
       if ($("btn-mobile-stop")) {
         $("btn-mobile-stop").disabled = !["streaming", "switching_camera", "reconnecting"].includes(code);
       }
       if ($("btn-mobile-disconnect")) {
-        $("btn-mobile-disconnect").disabled = code === "disconnected" || code === "expired";
+        $("btn-mobile-disconnect").disabled = code === "disconnected" || code === "unpaired" || code === "expired";
       }
     },
     onStream: async (remoteStream) => {
@@ -536,9 +545,12 @@ function disconnectMobileCamera() {
     remoteMobileClient.disconnect({ notify: true });
   }
   stopCamera({ keepMobilePanel: true });
-  setMobileConnBadge("disconnected", "Mobile disconnected");
+  setMobileConnBadge("unpaired", "Unpaired");
   $("btn-mobile-disconnect").disabled = true;
   $("btn-mobile-retry").disabled = true;
+  if ($("btn-mobile-stop")) $("btn-mobile-stop").disabled = true;
+  if ($("btn-mobile-switch-lens")) $("btn-mobile-switch-lens").disabled = true;
+  if ($("mobile-url-warn")) $("mobile-url-warn").classList.add("hidden");
   $("mobile-qr-img").style.display = "none";
   $("mobile-qr-placeholder").style.display = "block";
   $("mobile-pair-code").textContent = "——————";
@@ -2418,9 +2430,15 @@ async function init() {
   });
 
   $("btn-cam-start").addEventListener("click", () => startCamera());
-  $("btn-cam-stop").addEventListener("click", () => {
-    if (cameraSource === "mobile") disconnectMobileCamera();
-    else stopCamera();
+  $("btn-cam-stop").addEventListener("click", async () => {
+    if (cameraSource === "mobile") {
+      // Stop streaming cleanly while KEEPING the mobile device paired!
+      if (remoteMobileClient) await remoteMobileClient.stopStreamOnly();
+      stopCamera({ keepMobilePanel: true, keepRecognizerText: true });
+      setMobileConnBadge("stopped_by_user", "Stopped by User");
+    } else {
+      stopCamera();
+    }
   });
   $("btn-cam-switch").addEventListener("click", switchCamera);
   $("camera-source-select").addEventListener("change", (e) => {
@@ -2434,10 +2452,15 @@ async function init() {
   $("btn-fallback-mobile").addEventListener("click", connectMobileCamera);
   $("btn-new-qr").addEventListener("click", connectMobileCamera);
   $("btn-mobile-disconnect").addEventListener("click", disconnectMobileCamera);
+  if ($("btn-mobile-switch-lens")) {
+    $("btn-mobile-switch-lens").addEventListener("click", async () => {
+      if (remoteMobileClient) await remoteMobileClient.switchMobileCamera();
+    });
+  }
   if ($("btn-mobile-stop")) {
     $("btn-mobile-stop").addEventListener("click", async () => {
       if (remoteMobileClient) await remoteMobileClient.stopStreamOnly();
-      stopCamera({ keepMobilePanel: true });
+      stopCamera({ keepMobilePanel: true, keepRecognizerText: true });
       setMobileConnBadge("stopped_by_user", "Stopped by User");
     });
   }

@@ -37,6 +37,7 @@ export class RemoteMobileCameraClient {
     this.pendingIceCandidates = [];
     this.usePolling = false;
     this.pollTimer = null;
+    this.pollInFlight = false;
     this.pollIntervalMs = 700;
     this.heartbeatTimer = null;
     this.autoRetryTimer = null;
@@ -82,8 +83,12 @@ export class RemoteMobileCameraClient {
   async _sendSignal(type, payload = {}) {
     if (!this.session) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.usePolling) {
-      this.ws.send(JSON.stringify({ type, payload }));
-      return;
+      try {
+        this.ws.send(JSON.stringify({ type, payload }));
+        return;
+      } catch (_e) {
+        // Fall through to HTTP POST signaling if socket closed mid-send
+      }
     }
     await fetch(`/api/remote-camera/sessions/${encodeURIComponent(this.session.session_id)}/signal`, {
       method: "POST",
@@ -117,12 +122,25 @@ export class RemoteMobileCameraClient {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   }
 
+  _isPeerLive() {
+    if (!this.pc) return false;
+    const cs = this.pc.connectionState;
+    const ice = this.pc.iceConnectionState;
+    return cs === "connected" || ice === "connected" || ice === "completed";
+  }
+
+  _isPeerConnectingOrLive() {
+    if (!this.pc) return false;
+    return this._isPeerLive() || this.pc.connectionState === "connecting" || this.pc.iceConnectionState === "checking";
+  }
+
   _startPolling(intervalMs = 700) {
     this._stopPolling();
     this.usePolling = true;
     this.pollIntervalMs = intervalMs;
     this.pollTimer = setInterval(async () => {
-      if (!this.session || this.closed) return;
+      if (!this.session || this.closed || this.pollInFlight) return;
+      this.pollInFlight = true;
       try {
         const res = await fetch(
           `/api/remote-camera/sessions/${encodeURIComponent(this.session.session_id)}/signal` +
@@ -134,20 +152,22 @@ export class RemoteMobileCameraClient {
         if (data.status && data.status.state === "expired") {
           // NEVER kill an active live WebRTC P2P stream because a cold Vercel container
           // without Redis returned `expired`!
-          const p2pLive = Boolean(this.pc && (this.pc.connectionState === "connected" || this.pc.connectionState === "connecting"));
-          if (p2pLive || !serverShared) {
+          if (this._isPeerConnectingOrLive() || !serverShared) {
             return;
           }
-          this.emitState("disconnected", "Disconnected");
+          this.emitState("unpaired", STATE_LABELS.unpaired);
           this._stopPolling();
           return;
         }
         const events = data.events || [];
-        this.lastSeq = data.latest_seq || this.lastSeq;
+        this.lastSeq = Math.max(this.lastSeq, Number(data.latest_seq) || 0);
         for (const ev of events) {
           await this._handleSignal(ev.type, ev.payload);
         }
-      } catch (_e) {}
+      } catch (_e) {
+      } finally {
+        this.pollInFlight = false;
+      }
     }, this.pollIntervalMs);
   }
 
@@ -243,20 +263,17 @@ export class RemoteMobileCameraClient {
       this.onStream(stream);
     };
 
-    const handleState = (st) => {
-      if (st === "connected" || st === "completed") {
+    const syncCombinedState = () => {
+      if (!this.pc) return;
+      const cs = this.pc.connectionState;
+      const ice = this.pc.iceConnectionState;
+      if (cs === "connected" || ice === "connected" || ice === "completed") {
         if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
         if (this.usePolling && this.pollIntervalMs !== 2500) this._startPolling(2500);
         this.emitState("streaming", "Connected");
-      } else if (st === "connecting" || st === "checking") {
-        if (!this.stoppedByUser) this.emitState("paired", "Connecting");
-      } else if (st === "disconnected") {
-        if (!this.stoppedByUser) {
-          if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
-          this.emitState("reconnecting", "Reconnecting");
-          this._scheduleAutoRetry();
-        }
-      } else if (st === "failed") {
+        return;
+      }
+      if (cs === "failed" || ice === "failed") {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
           this.emitState("reconnecting", "Connection failed", {
@@ -264,11 +281,23 @@ export class RemoteMobileCameraClient {
           });
           this._scheduleAutoRetry();
         }
+        return;
+      }
+      if (cs === "disconnected" || ice === "disconnected") {
+        if (!this.stoppedByUser) {
+          if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
+          this.emitState("reconnecting", "Reconnecting");
+          this._scheduleAutoRetry();
+        }
+        return;
+      }
+      if ((cs === "connecting" || ice === "checking") && !this.stoppedByUser) {
+        this.emitState("paired", "Connecting");
       }
     };
 
-    this.pc.onconnectionstatechange = () => { if (this.pc) handleState(this.pc.connectionState); };
-    this.pc.oniceconnectionstatechange = () => { if (this.pc) handleState(this.pc.iceConnectionState); };
+    this.pc.onconnectionstatechange = syncCombinedState;
+    this.pc.oniceconnectionstatechange = syncCombinedState;
     return this.pc;
   }
 
@@ -326,7 +355,7 @@ export class RemoteMobileCameraClient {
       }
       if (code === "disconnected") {
         this._teardownMedia();
-        this.emitState("disconnected", "Disconnected");
+        this.emitState("unpaired", STATE_LABELS.unpaired);
         this.onStreamEnded("disconnected");
         return;
       }
@@ -338,7 +367,7 @@ export class RemoteMobileCameraClient {
       this.onStreamEnded("stopped_by_user");
     } else if (type === "disconnect") {
       this._teardownMedia();
-      this.emitState("disconnected", "Disconnected");
+      this.emitState("unpaired", STATE_LABELS.unpaired);
       this.onStreamEnded("disconnected");
     }
   }
@@ -369,6 +398,13 @@ export class RemoteMobileCameraClient {
 
   stopFreezeWatchdog() {
     if (this.freezeTimer) { clearInterval(this.freezeTimer); this.freezeTimer = null; }
+  }
+
+  async switchMobileCamera() {
+    if (!this.session || this.closed) return;
+    this.stallTicks = 0;
+    this.emitState("switching_camera", STATE_LABELS.switching_camera);
+    await this._sendSignal("switch_camera", { by: "pc" });
   }
 
   async stopStreamOnly() {

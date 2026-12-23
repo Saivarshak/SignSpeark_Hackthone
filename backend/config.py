@@ -134,12 +134,17 @@ class Settings:
 
     # Wireless Mobile Camera (WebRTC signaling + optional TURN relay + optional Upstash Redis)
     public_app_url: str = field(default_factory=lambda: os.getenv("PUBLIC_APP_URL", "").strip().rstrip("/"))
+    remote_code_ttl_sec: int = field(default_factory=lambda: max(120, _env_int("REMOTE_CODE_TTL_SEC", 900)))
     remote_session_ttl_sec: int = field(default_factory=lambda: max(300, _env_int("REMOTE_SESSION_TTL_SEC", 86400)))
     turn_urls: str = field(default_factory=lambda: os.getenv("TURN_URLS", ""))
     turn_username: str = field(default_factory=lambda: os.getenv("TURN_USERNAME", ""))
     turn_credential: str = field(default_factory=lambda: os.getenv("TURN_CREDENTIAL", ""))
     upstash_redis_rest_url: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/"))
     upstash_redis_rest_token: str = field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip())
+
+    @property
+    def is_vercel(self) -> bool:
+        return _is_vercel_runtime()
 
     @property
     def ice_servers(self) -> list[dict[str, Any]]:

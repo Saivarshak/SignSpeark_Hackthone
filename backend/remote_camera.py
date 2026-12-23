@@ -113,6 +113,10 @@ class RemoteSession:
         }
 
 
+class RemoteStoreError(RuntimeError):
+    """Raised when the shared Redis session store is temporarily unreachable."""
+
+
 class _UpstashRedisClient:
     """Zero-dependency HTTP REST client for Upstash Redis (atomic signaling lists)."""
 
@@ -130,10 +134,13 @@ class _UpstashRedisClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise RemoteStoreError(f"Shared Redis store request failed: {exc}") from exc
         if "error" in data and data["error"]:
-            raise RuntimeError(f"Redis error: {data['error']}")
+            raise RemoteStoreError(f"Shared Redis error: {data['error']}")
         return data.get("result")
 
     def get_json(self, key: str) -> dict[str, Any] | None:
@@ -353,6 +360,12 @@ class RemoteCameraManager:
             sess.touch(self.ttl_seconds)
             if sess.state in ("waiting", "disconnected", "interrupted", "reconnecting"):
                 sess.state = "paired"
+            # Revoke the short 6-char pairing code once claimed so strangers cannot hijack
+            # an active session; the paired phone keeps its secret mobile_token for reconnects.
+            if self._code_index.get(sess.pairing_code) == sess.session_id:
+                self._code_index.pop(sess.pairing_code, None)
+            if self._redis:
+                self._redis.delete(f"ss:rc:c:{sess.pairing_code}")
             self._save_meta_remote(sess, save_code_index=False)
             self._emit_event(sess, "pc", "mobile", "status", {"state": sess.state, "mobile_claimed": True})
             return sess.to_public_status("mobile")
@@ -385,8 +398,9 @@ class RemoteCameraManager:
                 if sender_role == "mobile":
                     sess.mobile_claimed = False
                 state_changed = True
+            prev_activity = sess.last_activity
             sess.touch(self.ttl_seconds)
-            if state_changed:
+            if state_changed or (sess.last_activity - prev_activity) >= 60:
                 self._save_meta_remote(sess, save_code_index=False)
             target_role = "mobile" if sender_role == "pc" else "pc"
             return self._emit_event(sess, target_role, sender_role, msg_type, payload)
@@ -424,6 +438,9 @@ class RemoteCameraManager:
 
     def keepalive(self, sess: RemoteSession, role: str, token: str) -> dict[str, Any]:
         with self._lock:
+            if sess.is_expired:
+                sess.state = "expired"
+                raise ValueError("expired")
             if not self.verify_token(sess, role, token):
                 raise PermissionError("invalid_token")
             sess.touch(self.ttl_seconds)
