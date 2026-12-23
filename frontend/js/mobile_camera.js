@@ -33,6 +33,7 @@ let offerInFlight = false;
 
 let pc = null;
 let activeVideoSender = null;
+let pendingIceCandidates = [];
 let localStream = null;
 let facingMode = "environment"; // Prefer rear camera initially
 let cameraActive = false;
@@ -262,20 +263,19 @@ function scheduleAutoReconnect(reason = "connection dropped") {
 
 function createPeerConnection() {
   if (pc) {
-    try { pc.onconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
+    try { pc.onconnectionstatechange = null; pc.oniceconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
     pc = null;
     activeVideoSender = null;
   }
+  pendingIceCandidates = [];
   pc = new RTCPeerConnection({ iceServers });
 
   pc.onicecandidate = (ev) => {
     if (ev.candidate) sendSignal("ice", ev.candidate.toJSON());
   };
 
-  pc.onconnectionstatechange = () => {
-    if (!pc) return;
-    const st = pc.connectionState;
-    if (st === "connected") {
+  const handleState = (st) => {
+    if (st === "connected" || st === "completed") {
       cancelAutoReconnect();
       reconnectAttempts = 0;
       setBadges("Connected", "badge-success", "Paired", "Connected");
@@ -284,8 +284,8 @@ function createPeerConnection() {
       showErr("");
       if (usePolling && pollIntervalMs !== 2500) startPolling(2500);
       startAdaptiveQualityMonitor();
-    } else if (st === "connecting") {
-      if (!switchingCamera) setBadges("Reconnecting", "badge-info", "Paired", "Connecting video…");
+    } else if (st === "connecting" || st === "checking") {
+      if (!switchingCamera) setBadges("Connecting", "badge-info", "Paired", "Connecting…");
     } else if (st === "disconnected") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
@@ -294,12 +294,24 @@ function createPeerConnection() {
     } else if (st === "failed") {
       if (!stoppedByUser && !unpairedByUser && !switchingCamera) {
         if (usePolling && pollIntervalMs !== 700) startPolling(700);
-        showErr("Connection lost — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
+        setBadges("Connection failed", "badge-danger", "Paired", "Retrying…");
+        showErr("Connection failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).");
         scheduleAutoReconnect("ICE failed");
       }
     }
   };
+
+  pc.onconnectionstatechange = () => { if (pc) handleState(pc.connectionState); };
+  pc.oniceconnectionstatechange = () => { if (pc) handleState(pc.iceConnectionState); };
   return pc;
+}
+
+async function flushPendingIceCandidates() {
+  if (!pc || !pc.remoteDescription || pendingIceCandidates.length === 0) return;
+  const queued = pendingIceCandidates.splice(0, pendingIceCandidates.length);
+  for (const cand of queued) {
+    try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_e) {}
+  }
 }
 
 async function applyAdaptiveVideoParams(sender) {
@@ -338,13 +350,29 @@ async function openCameraStream(targetFacing) {
     height: { ideal: 480, max: 720 },
     frameRate: { ideal: 24, max: 30 },
   };
-  // Try exact facingMode first so switching Rear <-> Front reliably selects the other lens
+  // 1. Try exact facingMode first so Rear <-> Front reliably picks the requested lens
   try {
     return await navigator.mediaDevices.getUserMedia({
       video: { ...baseVideo, facingMode: { exact: targetFacing } },
       audio: false,
     });
   } catch (err) {
+    // 2. Fallback: enumerate videoinput devices and match front/rear label
+    if (navigator.mediaDevices.enumerateDevices) {
+      try {
+        const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+        const wantFront = targetFacing === "user";
+        const match = devs.find((d) =>
+          wantFront ? /front|user|selfie/i.test(d.label) : /back|rear|environment/i.test(d.label)
+        );
+        if (match && match.deviceId) {
+          return await navigator.mediaDevices.getUserMedia({
+            video: { ...baseVideo, deviceId: { exact: match.deviceId } },
+            audio: false,
+          });
+        }
+      } catch (_e2) {}
+    }
     if (err.name === "OverconstrainedError" || err.name === "ConstraintNotSatisfiedError") {
       return await navigator.mediaDevices.getUserMedia({
         video: { ...baseVideo, facingMode: { ideal: targetFacing } },
@@ -452,10 +480,11 @@ function stopStreaming({ userInitiated = true } = {}) {
   cancelAutoReconnect();
   if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
   if (pc) {
-    try { pc.onconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
+    try { pc.onconnectionstatechange = null; pc.oniceconnectionstatechange = null; pc.onicecandidate = null; pc.close(); } catch (_e) {}
     pc = null;
   }
   activeVideoSender = null;
+  pendingIceCandidates = [];
   releaseLocalTracks();
   releaseWakeLock();
 
@@ -503,6 +532,9 @@ async function switchFacing() {
     attachTrackEndedGuard(newTrack);
 
     // 4. Replace the outgoing WebRTC track IN-PLACE without closing peer or unpairing!
+    if (newTrack.readyState !== "live") {
+      throw new Error("New camera track is not live.");
+    }
     if (pc && activeVideoSender && pc.connectionState !== "closed" && pc.connectionState !== "failed") {
       await activeVideoSender.replaceTrack(newTrack);
       await applyAdaptiveVideoParams(activeVideoSender);
@@ -557,8 +589,14 @@ async function handleSignal(type, payload) {
   if (type === "answer" && pc && payload) {
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(payload));
+      await flushPendingIceCandidates();
     } catch (_e) {}
-  } else if (type === "ice" && pc && payload) {
+  } else if (type === "ice" && payload) {
+    if (!pc || !pc.remoteDescription) {
+      pendingIceCandidates.push(payload);
+      if (pendingIceCandidates.length > 60) pendingIceCandidates.shift();
+      return;
+    }
     try {
       await pc.addIceCandidate(new RTCIceCandidate(payload));
     } catch (_e) {}

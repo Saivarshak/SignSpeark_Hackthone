@@ -12,16 +12,17 @@
  */
 
 const STATE_LABELS = {
-  waiting: "Waiting for mobile…",
-  paired: "Connected",
+  waiting: "Waiting for mobile connection",
+  paired: "Connecting",
   permission_required: "Camera permission required",
   streaming: "Connected",
-  switching_camera: "Switching Camera",
+  switching_camera: "Switching camera",
   reconnecting: "Reconnecting",
   interrupted: "Reconnecting",
   stopped_by_user: "Stopped by User",
-  disconnected: "Disconnected",
-  expired: "Disconnected",
+  disconnected: "Connection failed",
+  unpaired: "Unpaired",
+  expired: "Unpaired",
 };
 
 export class RemoteMobileCameraClient {
@@ -33,6 +34,7 @@ export class RemoteMobileCameraClient {
     this.session = null;
     this.ws = null;
     this.pc = null;
+    this.pendingIceCandidates = [];
     this.usePolling = false;
     this.pollTimer = null;
     this.pollIntervalMs = 700;
@@ -220,9 +222,10 @@ export class RemoteMobileCameraClient {
 
   _createPeerConnection() {
     if (this.pc) {
-      try { this.pc.onconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
+      try { this.pc.onconnectionstatechange = null; this.pc.oniceconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
       this.pc = null;
     }
+    this.pendingIceCandidates = [];
     const iceServers = (this.session && this.session.ice_servers) || [
       { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
     ];
@@ -240,13 +243,13 @@ export class RemoteMobileCameraClient {
       this.onStream(stream);
     };
 
-    this.pc.onconnectionstatechange = () => {
-      if (!this.pc) return;
-      const st = this.pc.connectionState;
-      if (st === "connected") {
+    const handleState = (st) => {
+      if (st === "connected" || st === "completed") {
         if (this.autoRetryTimer) { clearTimeout(this.autoRetryTimer); this.autoRetryTimer = null; }
         if (this.usePolling && this.pollIntervalMs !== 2500) this._startPolling(2500);
         this.emitState("streaming", "Connected");
+      } else if (st === "connecting" || st === "checking") {
+        if (!this.stoppedByUser) this.emitState("paired", "Connecting");
       } else if (st === "disconnected") {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
@@ -256,14 +259,25 @@ export class RemoteMobileCameraClient {
       } else if (st === "failed") {
         if (!this.stoppedByUser) {
           if (this.usePolling && this.pollIntervalMs !== 700) this._startPolling(700);
-          this.emitState("reconnecting", "Reconnecting", {
-            error: "WebRTC stream interrupted — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).",
+          this.emitState("reconnecting", "Connection failed", {
+            error: "WebRTC stream failed — retrying automatically. Ensure both devices share Wi-Fi (or TURN relay).",
           });
           this._scheduleAutoRetry();
         }
       }
     };
+
+    this.pc.onconnectionstatechange = () => { if (this.pc) handleState(this.pc.connectionState); };
+    this.pc.oniceconnectionstatechange = () => { if (this.pc) handleState(this.pc.iceConnectionState); };
     return this.pc;
+  }
+
+  async _flushPendingIceCandidates() {
+    if (!this.pc || !this.pc.remoteDescription || this.pendingIceCandidates.length === 0) return;
+    const queued = this.pendingIceCandidates.splice(0, this.pendingIceCandidates.length);
+    for (const cand of queued) {
+      try { await this.pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_e) {}
+    }
   }
 
   async _handleSignal(type, payload) {
@@ -274,14 +288,20 @@ export class RemoteMobileCameraClient {
         this.stoppedByUser = false;
         const conn = this._createPeerConnection();
         await conn.setRemoteDescription(new RTCSessionDescription(payload));
+        await this._flushPendingIceCandidates();
         const answer = await conn.createAnswer();
         await conn.setLocalDescription(answer);
         await this._sendSignal("answer", conn.localDescription.toJSON());
-        this.emitState("paired", "Connected");
+        this.emitState("paired", "Connecting");
       } finally {
         this.offerInFlight = false;
       }
-    } else if (type === "ice" && this.pc && payload) {
+    } else if (type === "ice" && payload) {
+      if (!this.pc || !this.pc.remoteDescription) {
+        this.pendingIceCandidates.push(payload);
+        if (this.pendingIceCandidates.length > 60) this.pendingIceCandidates.shift();
+        return;
+      }
       try {
         await this.pc.addIceCandidate(new RTCIceCandidate(payload));
       } catch (_e) {}
@@ -369,8 +389,9 @@ export class RemoteMobileCameraClient {
 
   _teardownMedia() {
     this.stopFreezeWatchdog();
+    this.pendingIceCandidates = [];
     if (this.pc) {
-      try { this.pc.onconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
+      try { this.pc.onconnectionstatechange = null; this.pc.oniceconnectionstatechange = null; this.pc.onicecandidate = null; this.pc.close(); } catch (_e) {}
       this.pc = null;
     }
     if (this.remoteStream) {

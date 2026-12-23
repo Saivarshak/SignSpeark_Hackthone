@@ -799,3 +799,11 @@ def test_remote_camera_separate_code_ttl_and_atomic_redis_queues():
     mob_ev = mgr.poll_signals(reloaded, "mobile", reloaded.mobile_token, after_seq=0)
     assert [e["type"] for e in pc_ev["events"]] == ["status", "offer", "ice"]
     assert [e["type"] for e in mob_ev["events"]] == ["answer"]
+
+    # Multiple concurrent sessions remain strictly isolated
+    sess_b = mgr.create_session()
+    assert sess_b.session_id != sess.session_id
+    assert mgr.verify_token(reloaded, "pc", sess_b.pc_token) is False
+    assert mgr.verify_token(reloaded, "mobile", sess_b.mobile_token) is False
+    b_ev = mgr.poll_signals(sess_b, "pc", sess_b.pc_token, after_seq=0)
+    assert b_ev["events"] == []
