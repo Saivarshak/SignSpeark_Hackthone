@@ -382,16 +382,19 @@ async function ensureRemoteClient() {
         $("hdr-camera-badge").className = "badge badge-info";
         $("overlay-state-chip").textContent = "Waiting for Mobile";
         $("cam-status-text").textContent = "Status: waiting for mobile phone";
+        if ($("cam-placeholder-text")) $("cam-placeholder-text").innerHTML = "Scan the QR code or enter the 6-character code on your phone.";
       } else if (code === "paired") {
         $("hdr-camera-badge").textContent = "Camera: paired";
         $("hdr-camera-badge").className = "badge badge-indigo";
         $("overlay-state-chip").textContent = "Paired";
-        $("cam-status-text").textContent = "Status: mobile paired — starting camera…";
+        $("cam-status-text").textContent = "Status: mobile paired — tap Start Camera on your phone";
+        if ($("cam-placeholder-text")) $("cam-placeholder-text").innerHTML = "<strong>Mobile paired!</strong> Tap <strong>Start Camera</strong> on your phone to stream live video here.";
       } else if (code === "connecting" || code === "permission_required") {
         $("hdr-camera-badge").textContent = "Camera: connecting";
         $("hdr-camera-badge").className = "badge badge-info";
         $("overlay-state-chip").textContent = "Connecting";
         $("cam-status-text").textContent = "Status: connecting live mobile video…";
+        if ($("cam-placeholder-text")) $("cam-placeholder-text").innerHTML = "Connecting live mobile video stream…";
       } else if (code === "streaming") {
         $("hdr-camera-badge").textContent = "Camera: live";
         $("hdr-camera-badge").className = "badge badge-success";
@@ -736,6 +739,9 @@ function stopCamera({ keepMobilePanel = false, keepRecognizerText = false } = {}
   canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
   canvas.classList.add("hidden");
   $("cam-placeholder").classList.remove("hidden");
+  if (!keepMobilePanel && $("cam-placeholder-text")) {
+    $("cam-placeholder-text").innerHTML = "Click <strong>Start Camera</strong> to enable local hand tracking.";
+  }
 
   $("btn-cam-stop").disabled = true;
   $("cam-status-text").textContent = "Status: stopped";

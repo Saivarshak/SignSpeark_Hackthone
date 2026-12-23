@@ -645,6 +645,7 @@ async function unpairDevice() {
     }).catch(() => {});
   }
   if (ws) { try { ws.close(); } catch (_e) {} ws = null; }
+  try { window.history.replaceState(null, "", "/mobile"); } catch (_e) {}
   setBadges("Disconnected", "badge-neutral", "Unpaired", "Stopped by User");
   showInfo("Device unpaired and camera released.");
 }
@@ -706,19 +707,21 @@ async function claimAndConnect() {
   iceServers = res.data.ice_servers || iceServers;
   isVercelServerless = Boolean(res.data.vercel_serverless);
   sharedStoreEnabled = Boolean(res.data.shared_store_enabled);
+  if (sessionId && mobileToken) {
+    try {
+      const nextUrl = `/mobile?session=${encodeURIComponent(sessionId)}&token=${encodeURIComponent(mobileToken)}`;
+      if (location.pathname + location.search !== nextUrl) {
+        window.history.replaceState(null, "", nextUrl);
+      }
+    } catch (_e) {}
+  }
   $("mob-pair-card").classList.add("hidden");
   $("mob-cam-card").classList.remove("hidden");
   $("mob-session-desc").textContent = `Paired${pairingCode ? ` (${pairingCode})` : ""} — stays paired until you unpair.`;
-  setBadges("Paired", "badge-indigo", "Paired", "Starting camera…");
+  setBadges("Paired", "badge-indigo", "Paired", "Tap Start Camera");
+  showInfo("Paired with PC! Tap Start Camera below to allow camera access and start streaming live video.");
   startHeartbeat();
   connectSignaling();
-  // Attempt to start streaming automatically after successful pairing; if mobile browser
-  // requires a tap for camera permission, falls back gracefully to the Start Camera button.
-  setTimeout(() => {
-    if (!unpairedByUser && !stoppedByUser && !cameraActive) {
-      startMobileCamera({ autoInitiated: true });
-    }
-  }, 250);
   return true;
 }
 
@@ -747,7 +750,7 @@ function init() {
   mobileToken = params.get("token") || "";
 
   $("btn-mob-pair").addEventListener("click", pairByCode);
-  $("btn-mob-start").addEventListener("click", startMobileCamera);
+  $("btn-mob-start").addEventListener("click", () => startMobileCamera({ autoInitiated: false }));
   $("btn-mob-stop").addEventListener("click", () => stopStreaming({ userInitiated: true }));
   $("btn-mob-switch").addEventListener("click", switchFacing);
   $("btn-mob-disconnect").addEventListener("click", unpairDevice);

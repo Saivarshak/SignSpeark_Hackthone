@@ -882,3 +882,53 @@ def test_remote_camera_health_switch_signal_cold_start_and_503_handling(tmp_path
     r503 = client.post("/api/remote-camera/sessions")
     assert r503.status_code == 503
     assert "redis" in r503.json()["detail"].lower()
+
+
+def test_mobile_camera_independent_of_model_and_reconnect_switch_flow(tmp_path):
+    """Camera pairing, lens switching, temporary disconnect, and reconnection work
+    even when NO trained model is loaded — and never emit fabricated predictions."""
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.main import create_app
+
+    cfg = Settings(
+        data_dir=tmp_path / "data_nomodel",
+        models_dir=tmp_path / "models_nomodel",
+        upstash_redis_rest_url="",
+        upstash_redis_rest_token="",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # Confirm no model is trained, yet /api/predict never fabricates a sign
+    h = client.get("/api/health").json()
+    assert h["model_ready"] is False
+    dummy_lm = [[0.0, 0.0, 0.0]] + [[0.05 * i, 0.02 * i, 0.0] for i in range(1, 21)]
+    pr = client.post("/api/predict", json={"landmarks": dummy_lm, "handedness": "Right"}).json()
+    assert pr["accepted"] is False and pr["label"] is None and pr["state"] == "model_not_trained"
+
+    # Pairing works normally without a trained model
+    s = client.post("/api/remote-camera/sessions").json()
+    sid, pc_tok, mob_tok = s["session_id"], s["pc_token"], s["mobile_token"]
+    assert client.post(f"/api/remote-camera/sessions/{sid}/claim", json={"token": mob_tok}).status_code == 200
+
+    # Rear -> Front camera switch keeps session paired and active
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "mobile", "token": mob_tok, "type": "status", "payload": {"state": "streaming", "facing": "environment"}})
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "pc", "token": pc_tok, "type": "switch_camera", "payload": {"by": "pc"}})
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "mobile", "token": mob_tok, "type": "status", "payload": {"state": "switching_camera", "facing": "user"}})
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "mobile", "token": mob_tok, "type": "status", "payload": {"state": "streaming", "facing": "user"}})
+
+    # Simulate temporary network interruption + reconnect using SAME mobile_token (no new QR)
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "mobile", "token": mob_tok, "type": "status", "payload": {"state": "reconnecting"}})
+    reclaim = client.post(f"/api/remote-camera/sessions/{sid}/claim", json={"token": mob_tok})
+    assert reclaim.status_code == 200 and reclaim.json()["status"]["state"] == "paired"
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "mobile", "token": mob_tok, "type": "status", "payload": {"state": "streaming", "facing": "user"}})
+
+    # Explicit stop_stream pauses without unpairing; keepalive keeps lease alive
+    client.post(f"/api/remote-camera/sessions/{sid}/signal", json={"role": "pc", "token": pc_tok, "type": "stop_stream", "payload": {"by": "pc"}})
+    ka = client.post(f"/api/remote-camera/sessions/{sid}/keepalive?role=mobile&token={mob_tok}").json()
+    assert ka["ok"] is True and ka["status"]["mobile_claimed"] is True and ka["status"]["state"] == "stopped_by_user"
+
+    # Explicit unpair deletes session cleanly
+    assert client.delete(f"/api/remote-camera/sessions/{sid}?token={pc_tok}").status_code == 200
+    assert client.get(f"/api/remote-camera/sessions/{sid}/status?role=pc&token={pc_tok}").json()["state"] == "expired"
